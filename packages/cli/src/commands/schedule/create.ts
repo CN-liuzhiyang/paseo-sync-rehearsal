@@ -25,6 +25,7 @@ export interface ScheduleCreateOptions extends ScheduleCommandOptions, Automatio
   thinking?: string;
   cwd?: string;
   workspace?: string;
+  archiveOnFinish?: boolean;
   maxRuns?: string;
   expiresIn?: string;
   runNow?: boolean;
@@ -51,6 +52,7 @@ export async function runCreateCommand(
     thinking: options.thinking,
     cwd: options.cwd,
     workspace: options.workspace,
+    archiveOnFinish: options.archiveOnFinish,
     daemonTarget: options.daemonTarget,
     maxRuns: options.maxRuns,
     expiresIn: options.expiresIn,

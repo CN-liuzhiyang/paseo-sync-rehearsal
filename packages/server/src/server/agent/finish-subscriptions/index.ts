@@ -7,26 +7,43 @@ import type { FinishObservationResult } from "./internal/observation-buffer.js";
 import type { AgentMessageDelivery } from "../agent-messages/index.js";
 import { getParentAddressFromLabels } from "@getpaseo/protocol/agent-labels";
 import {
+  endsSubscription,
   formatFinishNotificationBody,
   finishNotificationEvents,
+  type FinishNotificationDetails,
   type FinishNotificationReason,
 } from "./internal/notification.js";
-import { createFailureLog, type FailureLog } from "./internal/failure-log.js";
+import {
+  createFollowing,
+  FOLLOW_LIMIT,
+  type FollowOutcome,
+  type Notice,
+} from "./internal/following.js";
+import { createFailureLog } from "./internal/failure-log.js";
+export { createChildActivity } from "./internal/child-activity.js";
 export { createJsonFinishSubscriptionStore } from "./internal/json-store.js";
 
-/**
- * A subscription that has told its caller "ended its turn, still has background work" stays alive
- * until the child settles or one of these limits ends it. The limits are what keeps two agents
- * that each wait on the other, or a child whose work never finishes, from being followed forever.
- * A day covers a long build or test run that outlives a working session; 50 turns is far more than
- * a child that is merely slow to finish ends, and bounds how long two agents prompting each other
- * can keep a subscription alive. Either one ends the subscription with a "stopped following" note.
- */
-export const FOLLOW_LIMIT_MS = 24 * 60 * 60 * 1000;
+export const FOLLOW_LIMIT_MS = 24 * 60 * 60_000;
 export const FOLLOW_LIMIT_TURNS = 50;
-/** An idle child that is being followed may settle without ever starting another turn. */
 const RECHECK_INTERVAL_MS = 10_000;
-const RECHECK = Symbol("recheck");
+const RECHECK: FinishObservationResult = {
+  status: "idle",
+  final: null,
+  lastMessage: null,
+  error: null,
+  workChanged: true,
+};
+
+type FinishNotice = Notice & FinishNotificationDetails;
+
+export interface ChildActivity {
+  running: boolean;
+  providerBackgroundWork: boolean;
+  queuedMessages: boolean;
+  uncertain?:
+    | "its background state could not be read"
+    | "its runtime was replaced while being checked";
+}
 
 export interface FinishSubscription {
   id: string;
@@ -35,28 +52,19 @@ export interface FinishSubscription {
   serverId?: string;
   /** Creation subscriptions stop reporting after the child is detached. */
   requireParentOwnership?: boolean;
-  /** Set once the caller was told the child's turn ended with work still pending. */
+  /**
+   * Set once the child ended a turn while it was still working and the caller was told so.
+   * The subscription then follows the child until it settles or the follow limit passes.
+   */
   followingSince?: string;
-  /** Turns the child has ended, unsettled, since `followingSince`. */
+  /** Unsettled turns after the interim notice, carried across daemon restarts. */
   followedTurns?: number;
 }
-/** What an idle child may still do on its own, as far as this daemon can tell. */
-export interface ChildActivity {
-  /** It started another turn since the one that just ended. */
-  running: boolean;
-  /** Its provider reports background work, or a completion it has not yet been told about. */
-  providerBackgroundWork: boolean;
-  /** Messages addressed to it that have not started a turn yet. */
-  queuedMessages: boolean;
-  /**
-   * The answer above cannot be trusted: its provider has the probe but did not answer it, or the
-   * runtime that answered is no longer the child's. Not knowing counts as not settled. The text
-   * goes into the notification to the caller.
-   */
-  uncertain?:
-    | "its background state could not be read"
-    | "its runtime was replaced while being checked";
-}
+/**
+ * Work that will start the child's next turn without a new prompt from the caller.
+ * Recurring triggers such as heartbeats are not pending work: they never settle.
+ */
+export type PendingWork = "turn" | "background work" | "queued messages" | "delegated agents";
 export interface FinishSubscriptionStore {
   list(): Promise<FinishSubscription[]>;
   put(subscription: FinishSubscription): Promise<void>;
@@ -68,21 +76,19 @@ export interface FinishObservationSession {
 }
 export interface FinishObservation {
   open(subscription: FinishSubscription, signal: AbortSignal): Promise<FinishObservationSession>;
+  /** The child's own pending work. Empty when its host cannot tell, as for remote children. */
+  pendingWork(subscription: FinishSubscription): readonly PendingWork[];
 }
 interface Dependencies extends FinishObservation {
   store: FinishSubscriptionStore;
   messages(): AgentMessageDelivery;
   callerIsActive(agentId: string): Promise<boolean>;
-  /**
-   * Without it every ended turn is final. With it, a local child whose turn ended is only final
-   * once nothing here says it will go on by itself and nothing about it is unknown: a rejected
-   * call counts as unknown. A subscription to a child on another host is never followed: its
-   * activity is not visible from here.
-   */
-  childActivity?(childAgentId: string): Promise<ChildActivity>;
   serverId: string;
   logger: Logger;
   retryDelayMs?: number;
+  /** How long a child that is still working is followed before the subscription gives up. */
+  followLimitMs?: number;
+  childActivity?(childAgentId: string): Promise<ChildActivity>;
   recheckIntervalMs?: number;
   now?: () => number;
 }
@@ -109,82 +115,17 @@ interface Watch {
   decide(accepted: boolean): void;
   pending: boolean;
   task?: Promise<void>;
-}
-interface Following {
-  since: number;
-  turns: number;
-}
-/** What `deliver` says beyond the child's reason. */
-interface NotificationView {
-  reason?: FinishNotificationReason;
-  unsettled?: readonly string[];
-  limit?: string;
-  settledQuietly?: "same reply" | "later reply";
-  subscriptionEnds?: boolean;
-}
-
-/**
- * Where one subscription stands in telling its caller about one child. Every state holds only
- * what it needs, and says what comes after it; the main loop in `run` just advances the state.
- * Two things move a `waiting` state: the observation produced a result, or a followed child was
- * due for a recheck.
- */
-type Stage = Waiting | Recording | Delivering | typeof ENDING;
-interface Waiting {
-  kind: "waiting";
-  /** Set once the caller was told the child is still working. Only a followed child is rechecked. */
-  following?: Following;
-  /** The last turn the child ended on, carrying the newest reply it gave. */
-  lastEnded?: FinishObservationResult;
-  /** The reply the caller last received for this child (null: that notice carried none). */
-  told?: string | null;
-}
-/** The follow mark goes to disk, then `next`. */
-interface Recording {
-  kind: "recording";
-  following: Following;
-  next: Stage;
-}
-/** The caller is told. Retried until the notification is acknowledged, then `next`. */
-interface Delivering {
-  kind: "delivering";
-  result: FinishObservationResult;
-  view: NotificationView;
-  next: Stage;
-}
-/** The caller has been told everything: only the record is left to remove. */
-const ENDING = { kind: "ending" } as const;
-type FollowEvent = { kind: "result"; result: FinishObservationResult } | { kind: "recheck" };
-/** Stands in for the last turn when a recovered subscription has observed none yet. */
-const NOTHING_OBSERVED: FinishObservationResult = {
-  status: "idle",
-  final: null,
-  lastMessage: null,
-  error: null,
-};
-const UNREADABLE: NonNullable<ChildActivity["uncertain"]> =
-  "its background state could not be read";
-
-function tell(result: FinishObservationResult, view: NotificationView, next: Stage): Delivering {
-  return { kind: "delivering", result, view, next };
-}
-function limitReached(following: Following, now: number): string | undefined {
-  if (now - following.since >= FOLLOW_LIMIT_MS) return "24 hours";
-  if (following.turns >= FOLLOW_LIMIT_TURNS) return `${FOLLOW_LIMIT_TURNS} more turns`;
-  return undefined;
+  /** Decides a followed child's state again; see `createFollowing`. */
+  recheck?(): void;
 }
 function key(record: FinishSubscription): string {
   return JSON.stringify([record.callerAgentId, record.childAgentId, record.serverId]);
 }
-function plural(count: number, noun: string): string {
-  return `${count} ${noun}${count === 1 ? "" : "s"}`;
-}
-function restoreFollowing(records: readonly FinishSubscription[]): Following | undefined {
-  // A record without the mark is a newer registration for the same pair: the caller prompted again.
-  if (!records.every((record) => record.followingSince)) return undefined;
-  const since = Math.min(...records.map((record) => Date.parse(record.followingSince!)));
-  if (Number.isNaN(since)) return undefined;
-  return { since, turns: Math.max(...records.map((record) => record.followedTurns ?? 0)) };
+function restoreFollowingSince(records: readonly FinishSubscription[]): string | undefined {
+  // An unmarked registration for this pair may be a newer prompt.
+  const marks = records.map((record) => Date.parse(record.followingSince ?? ""));
+  const since = Math.min(...marks);
+  return Number.isFinite(since) ? new Date(since).toISOString() : undefined;
 }
 
 /** Owns durable intent, live observation, supersession, and dispatch acknowledgment. */
@@ -226,6 +167,18 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
     group.delete(watch);
     if (!group.size && watches.get(key(watch.records[0]!)) === group)
       watches.delete(key(watch.records[0]!));
+  }
+  /**
+   * A watch that ends without telling its caller leaves that caller's own watchers with no event:
+   * the caller may have no work left now.
+   */
+  function recheckCallerOf(watch: Watch): void {
+    const { callerAgentId } = watch.records[0]!;
+    for (const group of watches.values())
+      for (const watcher of group) {
+        const record = watcher.records[0]!;
+        if (record.childAgentId === callerAgentId && !record.serverId) watcher.recheck?.();
+      }
   }
   async function remove(watch: Watch): Promise<void> {
     // Only IDs captured by this observer are eligible; newer registrations survive.
@@ -285,69 +238,21 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
     if (result.status === "permission") return "needs permission";
     return result.reason ?? "finished";
   }
-  function delegatedBy(agentId: string): number {
-    let count = 0;
-    for (const group of watches.values())
-      for (const watch of group) if (watch.records[0]!.callerAgentId === agentId) count++;
-    return Math.max(count, registering.has(agentId) ? 1 : 0);
-  }
-  /** Empty only when nothing says the child will go on by itself, and nothing is left unknown. */
-  async function unsettledReasons(childAgentId: string, log: FailureLog): Promise<string[]> {
-    const reasons: string[] = [];
-    const delegated = delegatedBy(childAgentId);
-    if (delegated) reasons.push(`waiting on ${plural(delegated, "delegated agent")}`);
-    let activity: ChildActivity | undefined;
-    try {
-      activity = await deps.childActivity?.(childAgentId);
-      log.recovered(childAgentId, { childAgentId }, "Can tell whether the child settled again");
-    } catch (error) {
-      // Not knowing is not the same as nothing pending: stay subscribed and ask again.
-      log.failed(
-        childAgentId,
-        { err: error, childAgentId },
-        "Could not tell whether the child settled",
-      );
-      reasons.push(UNREADABLE);
-    }
-    if (activity?.providerBackgroundWork)
-      reasons.push("provider reports unfinished background tasks");
-    if (activity?.queuedMessages) reasons.push("has queued messages");
-    if (activity?.running) reasons.push("started another turn");
-    if (activity?.uncertain) reasons.push(activity.uncertain);
-    return reasons;
-  }
-  function persistFollowing(watch: Watch, state: Following): Promise<void> {
-    return serialize(async () => {
-      // A superseded or closing watch must not write its record back after it was removed.
-      if (watch.controller.signal.aborted) return;
-      for (const [index, record] of watch.records.entries()) {
-        const next = {
-          ...record,
-          followingSince: new Date(state.since).toISOString(),
-          followedTurns: state.turns,
-        };
-        await deps.store.put(next);
-        watch.records[index] = next;
-      }
-    });
-  }
-  /** True once every notification was acknowledged; false if the watch ended first. */
   async function deliver(
     record: FinishSubscription,
-    result: FinishObservationResult,
+    notice: FinishNotice,
     permissions: Set<string>,
     signal: AbortSignal,
-    view: NotificationView,
-  ): Promise<boolean> {
-    const requests = result.final?.pendingPermissions ?? [];
-    const reason = view.reason ?? reasonFor(result);
+  ): Promise<void> {
+    const { reason, result } = notice;
+    const requests = result?.final?.pendingPermissions ?? [];
     for (const id of permissions)
       if (!requests.some((request) => request.id === id)) permissions.delete(id);
     const acknowledgments: Promise<unknown>[] = [];
     for (const request of reason === "needs permission" ? requests : [undefined]) {
-      if (signal.aborted) return false;
+      if (signal.aborted) return;
       if (request && permissions.has(request.id)) continue;
-      const title = result.final?.title ?? record.childAgentId;
+      const title = result?.final?.title ?? record.childAgentId;
       const receipt = deps.messages().enqueue({
         recipientId: record.callerAgentId,
         prompt: formatFinishNotificationBody({
@@ -355,12 +260,13 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
           serverId: record.serverId ?? deps.serverId,
           title,
           reason,
-          lastAssistantMessage: result.lastMessage,
+          lastAssistantMessage: result?.lastMessage ?? null,
           permissionRequest: request,
-          unsettled: view.unsettled,
-          limit: view.limit,
-          settledQuietly: view.settledQuietly,
-          subscriptionEnds: view.subscriptionEnds,
+          pendingWork: notice.work,
+          workDetails: notice.workDetails,
+          limit: notice.limit,
+          settledQuietly: notice.settledQuietly,
+          subscriptionEnds: notice.subscriptionEnds,
         }),
         source: {
           kind: "agent-notification",
@@ -369,7 +275,8 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
           title,
           event: finishNotificationEvents[reason],
         },
-        activeTurnBehavior: "steer",
+        // A finish report never enters a running turn.
+        activeTurnBehavior: "queue",
         unarchive: false,
       });
       acknowledgments.push(
@@ -380,7 +287,42 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       );
     }
     await abortable(Promise.all(acknowledgments), signal);
-    return !signal.aborted;
+  }
+  function delegations(agentId: string): FinishSubscription[] {
+    const records: FinishSubscription[] = [];
+    for (const group of watches.values())
+      for (const watch of group)
+        if (watch.records[0]!.callerAgentId === agentId) records.push(watch.records[0]!);
+    return records;
+  }
+  function delegates(agentId: string): boolean {
+    return registering.has(agentId) || delegations(agentId).length > 0;
+  }
+  /**
+   * Whether one of the agent's delegations can still bring it a notice. A delegate that has settled
+   * is about to report; a delegate that only waits on agents in `chain` never will, so agents that
+   * wait on each other settle together.
+   */
+  function awaitsDelegates(agentId: string, chain: Set<string>): boolean {
+    if (registering.has(agentId)) return true;
+    const next = new Set(chain).add(agentId);
+    return delegations(agentId).some((delegation) => {
+      // A remote delegate's work is known only to its host.
+      if (delegation.serverId) return true;
+      const delegate = delegation.childAgentId;
+      if (next.has(delegate)) return false;
+      if (deps.pendingWork(delegation).length > 0 || delegations(delegate).length === 0)
+        return true;
+      return awaitsDelegates(delegate, next);
+    });
+  }
+  /** Everything that will start the child's next turn by itself. */
+  function pendingWork(record: FinishSubscription): PendingWork[] {
+    // A remote child's own subscriptions and pending work live on its host.
+    if (record.serverId) return [];
+    const work = [...deps.pendingWork(record)];
+    if (awaitsDelegates(record.childAgentId, new Set())) work.push("delegated agents");
+    return work;
   }
   async function run(watch: Watch, group: Set<Watch>): Promise<void> {
     const signal = watch.controller.signal;
@@ -391,25 +333,151 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         (intent) => intent.requireParentOwnership === true,
       ),
     };
-    const permissions = new Set<string>();
     const now = deps.now ?? Date.now;
-    // Only a child on this host whose activity is known can be followed past an ended turn.
-    const canFollow = deps.childActivity !== undefined && !record.serverId;
+    const limitMs = deps.followLimitMs ?? FOLLOW_LIMIT_MS;
+    const timeLimit = limitMs === FOLLOW_LIMIT_MS ? "24 hours" : `${limitMs} ms`;
+    const probe = record.serverId ? undefined : deps.childActivity;
+    const activityLog = createFailureLog(deps.logger);
+    let followingSince = record.serverId ? undefined : restoreFollowingSince(watch.records);
+    let followedTurns = followingSince
+      ? Math.max(...watch.records.map((intent) => intent.followedTurns ?? 0))
+      : 0;
+    let work: readonly PendingWork[] = [];
+    let workDetails: FinishNotificationDetails["workDetails"];
+    let workChecked = false;
+    let lastObserved: FinishObservationResult | undefined;
+    let lastEnded: FinishObservationResult | undefined;
+    let told: string | null = null;
+
+    function saveProgress(
+      records: readonly FinishSubscription[],
+      since: string,
+      turns: number,
+    ): Promise<void> {
+      return serialize(async () => {
+        // Superseded watches must not write back records removed by a newer registration.
+        signal.throwIfAborted();
+        for (const { id } of records) {
+          const index = watch.records.findIndex((intent) => intent.id === id);
+          const updated = { ...watch.records[index]!, followingSince: since, followedTurns: turns };
+          await deps.store.put(updated);
+          watch.records[index] = updated;
+        }
+      });
+    }
+
+    async function refreshWork(): Promise<void> {
+      let activity: ChildActivity | undefined;
+      let uncertainty: ChildActivity["uncertain"];
+      if (probe) {
+        const childAgentId = record.childAgentId;
+        try {
+          activity = await abortable(probe(childAgentId), signal);
+          activityLog.recovered(
+            childAgentId,
+            { childAgentId },
+            "Can tell whether the child settled again",
+          );
+        } catch (error) {
+          signal.throwIfAborted();
+          activityLog.failed(
+            childAgentId,
+            { err: error, childAgentId },
+            "Could not tell whether the child settled",
+          );
+          uncertainty = "its background state could not be read";
+        }
+      }
+      const pending = new Set(pendingWork(record));
+      const details: NonNullable<typeof workDetails> = {};
+      uncertainty ??= activity?.uncertain;
+      if (activity?.providerBackgroundWork || uncertainty) {
+        pending.add("background work");
+        details["background work"] = uncertainty ?? "provider reports unfinished background tasks";
+      }
+      if (activity?.running) {
+        pending.add("turn");
+        details.turn = "started another turn";
+      }
+      if (activity?.queuedMessages) {
+        pending.add("queued messages");
+        details["queued messages"] = "has queued messages";
+      }
+      if (probe && pending.has("delegated agents")) {
+        const count = Math.max(1, delegations(record.childAgentId).length);
+        details["delegated agents"] =
+          `waiting on ${count} delegated agent${count === 1 ? "" : "s"}`;
+      }
+      work = [...pending];
+      workDetails = probe ? details : undefined;
+    }
+
+    // The upstream timer uses wall time. Preserve the recovered age with an injected clock.
+    const recoveredMark =
+      deps.now && followingSince
+        ? new Date(Date.now() + Date.parse(followingSince) - now()).toISOString()
+        : followingSince;
+    let newMark: string | undefined;
+    const following = createFollowing({
+      records: watch.records.map((intent) => ({ ...intent, followingSince: recoveredMark })),
+      store: {
+        async put(intent) {
+          newMark ??= deps.now ? new Date(now()).toISOString() : intent.followingSince!;
+          await saveProgress([intent], newMark, 0);
+        },
+      },
+      limitMs,
+      pendingWork: () => work,
+      reasonFor,
+    });
+    watch.recheck = following.recheck;
+    const permissions = new Set<string>();
     let observation: FinishObservationSession | undefined;
-    // One observation stays outstanding between events, so a result that lands while the
-    // subscription is busy with something else is still there for the next pass.
-    let inflight: Promise<FinishObservationResult | undefined> | undefined;
+    // A recheck can win the race without consuming the outstanding read.
+    let inflight: Promise<FinishObservationResult> | undefined;
+    let observedResult: FinishObservationResult | undefined;
+    /** One outcome and how far it got. Retries resume it: nothing is lost or sent twice. */
+    let current:
+      | { outcome: FollowOutcome; decided: boolean; notice?: FinishNotice; sent: boolean }
+      | undefined;
     let remoteFailures = 0;
     let retries = 0;
     let warned = false;
-    const activityLog = createFailureLog(deps.logger);
-    async function observeNext(): Promise<FinishObservationResult | undefined> {
+    function readObservation(session: FinishObservationSession): Promise<FinishObservationResult> {
+      inflight ??= abortable(session.next(), signal).then((result) => {
+        observedResult = result;
+        return result;
+      });
+      return inflight;
+    }
+    async function observeNext(): Promise<FollowOutcome | undefined> {
       try {
         observation ??= await deps.open(record, signal);
-        const result = await abortable(observation.next(), signal);
-        remoteFailures = 0;
-        return result;
+        const reading = readObservation(observation);
+        const timer = new AbortController();
+        try {
+          const observed =
+            followingSince && (probe || deps.now)
+              ? Promise.race([
+                  reading,
+                  pause(deps.recheckIntervalMs ?? RECHECK_INTERVAL_MS, RECHECK, {
+                    signal: AbortSignal.any([signal, timer.signal]),
+                  }),
+                ])
+              : reading;
+          const result = await following.next(observed, signal);
+          if (result === observedResult) {
+            inflight = undefined;
+            observedResult = undefined;
+          }
+          remoteFailures = 0;
+          return result;
+        } finally {
+          timer.abort();
+        }
       } catch (error) {
+        inflight = undefined;
+        observedResult = undefined;
         await observation?.close();
         observation = undefined;
         signal.throwIfAborted();
@@ -426,156 +494,162 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         };
       }
     }
-    /**
-     * The next thing that happens to the subscription: the observation produced a result, or,
-     * for a followed child, it is time to look again. undefined: nothing could be observed.
-     */
-    async function nextEvent(followed: boolean): Promise<FollowEvent | undefined> {
-      inflight ??= observeNext();
-      const timer = new AbortController();
-      try {
-        const outcome = await Promise.race([
-          inflight,
-          ...(followed
-            ? [
-                pause<typeof RECHECK>(deps.recheckIntervalMs ?? RECHECK_INTERVAL_MS, RECHECK, {
-                  signal: AbortSignal.any([signal, timer.signal]),
-                }),
-              ]
-            : []),
-        ]);
-        if (outcome === RECHECK) return { kind: "recheck" };
-        inflight = undefined;
-        return outcome ? { kind: "result", result: outcome } : undefined;
-      } catch (error) {
-        inflight = undefined;
-        throw error;
-      } finally {
-        timer.abort();
+    async function end(notified: boolean): Promise<true> {
+      await remove(watch);
+      stop(watch, group);
+      if (!notified) recheckCallerOf(watch);
+      return true;
+    }
+    function followTimeElapsed(since: string): boolean {
+      return now() - Date.parse(since) >= limitMs;
+    }
+    function latestMessage(result: FinishObservationResult): string | null {
+      return result.lastMessage ?? lastEnded?.lastMessage ?? null;
+    }
+    async function newerResultAfterWorkCheck(result: FinishObservationResult): Promise<boolean> {
+      if (!workChecked) {
+        if (result.workChanged && observation)
+          void readObservation(observation).catch(() => undefined);
+        await refreshWork();
+        workChecked = true;
       }
+      if (!result.workChanged || work.length || !inflight) return false;
+      // Give a newer turn result already arriving during the probe precedence.
+      return Promise.race([
+        inflight.then(
+          () => true,
+          () => true,
+        ),
+        turn().then(() => false),
+      ]);
     }
-    /**
-     * Whether the observation already has something the caller has not been told: a result, or a
-     * failure. A recheck must never talk over it. The event loop turns once first, so that whatever
-     * is already on its way in has arrived.
-     */
-    async function observationHasNews(): Promise<boolean> {
-      if (!inflight) return false;
-      const arrived = inflight.then(
-        () => true,
-        () => true,
-      );
-      return Promise.race([arrived, turn().then(() => false)]);
-    }
-    /**
-     * Before anything is told or recorded: wait out re-prompts whose dispatch is undecided, and
-     * check that the caller still wants to hear. A stage is returned when the answer is no.
-     */
-    async function holdOff(
+    async function advanceFollow(
       result: FinishObservationResult,
-      waiting: Waiting,
-    ): Promise<Stage | undefined> {
-      await decisions(group);
-      if (signal.aborted) return waiting;
-      return (await suppressed(record, result)) ? ENDING : undefined;
-    }
-    /** Event: the child ended a turn, or something else happened to it. */
-    async function onResult(waiting: Waiting, result: FinishObservationResult): Promise<Stage> {
-      const held = await holdOff(result, waiting);
-      if (held) return held;
-      const reason = reasonFor(result);
-      if (!canFollow || reason !== "finished") {
-        // Told as it is. A permission request leaves the subscription waiting for the next result.
-        return tell(result, {}, reason === "needs permission" ? waiting : ENDING);
-      }
-      const unsettled = await unsettledReasons(record.childAgentId, activityLog);
-      if (!unsettled.length) return tell(result, { subscriptionEnds: true }, ENDING);
-      const lastEnded = {
-        ...result,
-        lastMessage: result.lastMessage ?? waiting.lastEnded?.lastMessage ?? null,
-      };
-      const { following } = waiting;
-      if (!following) {
-        // The mark goes to disk before the caller is told, so a restart in between loses only this
-        // notice, never the final reply, and never starts the 24 hours over. The other order would
-        // repeat the notice after a restart and reset the limit.
-        const begun = { since: now(), turns: 0 };
-        const next: Waiting = {
-          kind: "waiting",
-          following: begun,
-          lastEnded,
-          told: result.lastMessage,
+    ): Promise<FinishNotice | undefined> {
+      if (!followingSince || !work.length || result.workChanged) return undefined;
+      const turns = followedTurns + 1;
+      let limit: string | undefined;
+      if (followTimeElapsed(followingSince)) limit = timeLimit;
+      else if (turns >= FOLLOW_LIMIT_TURNS) limit = `${FOLLOW_LIMIT_TURNS} more turns`;
+      if (limit) {
+        return {
+          reason: "is still working",
+          result: { ...result, lastMessage: latestMessage(result) },
+          work,
+          limit,
+          workDetails,
         };
-        const notice = tell(result, { reason: "is still working", unsettled }, next);
-        return { kind: "recording", following: begun, next: notice };
       }
-      const turned = { since: following.since, turns: following.turns + 1 };
-      const limit = limitReached(turned, now());
-      if (limit) return tell(lastEnded, { reason: "stopped following", limit }, ENDING);
-      const next: Waiting = { kind: "waiting", following: turned, lastEnded, told: waiting.told };
-      return { kind: "recording", following: turned, next };
+      await saveProgress(watch.records, followingSince, turns);
+      followedTurns = turns;
+      return undefined;
     }
-    /**
-     * Event: a followed child is due for a look. Its background work may end without waking it,
-     * and then no turn ends that would say so. The limits do not depend on anything having been
-     * observed, which is what keeps a recovered subscription from being followed forever.
-     */
-    async function onRecheck(waiting: Waiting): Promise<Stage> {
-      const { following } = waiting;
-      if (!following) return waiting;
-      const limit = limitReached(following, now());
-      if (!limit && (await unsettledReasons(record.childAgentId, activityLog)).length)
-        return waiting;
-      const ended = waiting.lastEnded ?? NOTHING_OBSERVED;
-      const held = await holdOff(ended, waiting);
-      if (held) return held;
-      if (limit) return tell(ended, { reason: "stopped following", limit }, ENDING);
-      // The probe took a while. If the child ended a real turn meanwhile, that result is the news.
-      if (await observationHasNews()) return waiting;
-      const repeats = ended.lastMessage !== null && ended.lastMessage === waiting.told;
-      const settledQuietly = repeats ? "same reply" : "later reply";
-      return tell(ended, { reason: "finished", settledQuietly, subscriptionEnds: true }, ENDING);
+    async function finishNotice(
+      result: FinishObservationResult,
+      reason: FinishNotificationReason,
+      rechecked: boolean,
+    ): Promise<FinishNotice | undefined> {
+      if (reason === "finished") {
+        if (await newerResultAfterWorkCheck(result)) return undefined;
+        const limitNotice = await advanceFollow(result);
+        if (limitNotice) return limitNotice;
+      }
+      let notice: Notice | undefined;
+      if (rechecked && !lastObserved) {
+        if (!work.length) notice = { reason: "finished", result, work };
+      } else {
+        notice = await following.decide(result);
+      }
+      if (!rechecked) lastObserved = result;
+      if (reason === "finished" && !result.workChanged) {
+        lastEnded = { ...result, lastMessage: latestMessage(result) };
+      }
+      if (!notice) return undefined;
+      if (notice.reason === "ended its turn but is still working") {
+        followingSince = newMark;
+        return { ...notice, workDetails };
+      }
+      if (notice.reason !== "finished") return notice;
+      const subscriptionEnds = Boolean(probe || followingSince);
+      if (!result.workChanged) return { ...notice, subscriptionEnds };
+      const lastMessage = latestMessage(result);
+      return {
+        ...notice,
+        result: { ...result, lastMessage },
+        subscriptionEnds,
+        settledQuietly: lastMessage !== null && lastMessage === told ? "same reply" : "later reply",
+      };
     }
-    async function advance(stage: Waiting | Recording | Delivering): Promise<Stage> {
-      switch (stage.kind) {
-        case "waiting": {
-          const event = await nextEvent(stage.following !== undefined);
-          if (!event) {
-            await delay(signal, retries++);
-            return stage;
-          }
-          return event.kind === "result" ? onResult(stage, event.result) : onRecheck(stage);
+    async function decide(
+      outcome: FollowOutcome,
+    ): Promise<FinishNotice | undefined | "suppressed"> {
+      // A queued follow-up cannot start until the current permission is answered.
+      // Its pending registration must not hold the running turn's checkpoint.
+      if (outcome === FOLLOW_LIMIT || outcome.status !== "permission" || watch.pending)
+        await decisions(group);
+      signal.throwIfAborted();
+
+      const rechecked = outcome === RECHECK;
+      const result = rechecked
+        ? { ...(lastObserved ?? RECHECK), workChanged: true as const }
+        : outcome;
+      if (await suppressed(record, result === FOLLOW_LIMIT ? lastObserved : result))
+        return "suppressed";
+
+      if (
+        result === FOLLOW_LIMIT ||
+        (rechecked && followingSince && followTimeElapsed(followingSince))
+      ) {
+        return {
+          reason: "is still working",
+          result: lastEnded ?? null,
+          work: pendingWork(record),
+          limit: timeLimit,
+        };
+      }
+      if (rechecked && lastObserved?.status === "permission") return undefined;
+      if (result.workChanged && !followingSince) return undefined;
+
+      const reason = rechecked && !lastObserved ? "finished" : reasonFor(result);
+      return finishNotice(result, reason, rechecked);
+    }
+    /** Handles one outcome. Returns true once the subscription has ended. */
+    async function step(): Promise<boolean> {
+      if (await suppressed(record)) return end(false);
+      if (!current) {
+        const outcome = await observeNext();
+        if (!outcome) {
+          await delay(signal, retries++);
+          return false;
         }
-        case "recording":
-          await persistFollowing(watch, stage.following);
-          return stage.next;
-        case "delivering":
-          // A delivery failure keeps the captured outcome and tries again; it never re-decides.
-          return (await deliver(record, stage.result, permissions, signal, stage.view))
-            ? stage.next
-            : stage;
+        current = { outcome, decided: false, sent: false };
       }
+      signal.throwIfAborted();
+      if (!current.decided) {
+        const notice = await decide(current.outcome);
+        if (notice === "suppressed") return end(false);
+        current = { ...current, decided: true, notice };
+      }
+      const { notice } = current;
+      if (notice && !current.sent) {
+        await deliver(record, notice, permissions, signal);
+        signal.throwIfAborted();
+        current.sent = true;
+        if (notice.reason === "ended its turn but is still working")
+          told = notice.result?.lastMessage ?? null;
+      }
+      // A removal failure retries only the commit, never the already accepted callback.
+      if (notice && endsSubscription(notice.reason)) return end(true);
+      current = undefined;
+      workChecked = false;
+      retries = 0;
+      warned = false;
+      return false;
     }
     try {
-      let stage: Stage = {
-        kind: "waiting",
-        following: canFollow ? restoreFollowing(watch.records) : undefined,
-      };
       while (!signal.aborted) {
         try {
-          if (stage.kind === "ending" || (await suppressed(record))) {
-            // Everything was told, or nobody is left to tell. A removal that fails is retried
-            // here alone, never the accepted notification.
-            await remove(watch);
-            stop(watch, group);
-            return;
-          }
-          const next = await advance(stage);
-          if (next !== stage) {
-            retries = 0;
-            warned = false;
-          }
-          stage = next;
+          if (await step()) return;
         } catch (error) {
           if (signal.aborted) return;
           // Delivery and storage failures retain the captured outcome and durable intent.
@@ -597,11 +671,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
 
   return {
     hasPendingForCaller(agentId) {
-      if (recovering || registering.has(agentId)) return true;
-      for (const group of watches.values()) {
-        for (const watch of group) if (watch.records[0]!.callerAgentId === agentId) return true;
-      }
-      return false;
+      return recovering || delegates(agentId);
     },
     start: () =>
       serialize(async () => {
@@ -671,4 +741,3 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
 }
 
 export { createFinishObservation } from "./internal/observation.js";
-export { createChildActivity } from "./internal/child-activity.js";
