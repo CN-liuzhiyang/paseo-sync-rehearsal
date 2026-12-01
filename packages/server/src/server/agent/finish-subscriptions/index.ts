@@ -20,6 +20,7 @@ import {
   type Notice,
 } from "./internal/following.js";
 import { createFailureLog } from "./internal/failure-log.js";
+export { createChildActivity } from "./internal/child-activity.js";
 export { createJsonFinishSubscriptionStore } from "./internal/json-store.js";
 
 export const FOLLOW_LIMIT_MS = 24 * 60 * 60_000;
@@ -404,7 +405,8 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       }
       if (probe && pending.has("delegated agents")) {
         const count = Math.max(1, delegations(record.childAgentId).length);
-        details["delegated agents"] = `waiting on ${count} delegated agent${count === 1 ? "" : "s"}`;
+        details["delegated agents"] =
+          `waiting on ${count} delegated agent${count === 1 ? "" : "s"}`;
       }
       work = [...pending];
       workDetails = probe ? details : undefined;
@@ -498,80 +500,69 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       if (!notified) recheckCallerOf(watch);
       return true;
     }
-    async function decide(outcome: FollowOutcome): Promise<FinishNotice | undefined | "suppressed"> {
-      // A queued follow-up cannot start until the current permission is answered.
-      // Its pending registration must not hold the running turn's checkpoint.
-      if (outcome === FOLLOW_LIMIT || outcome.status !== "permission" || watch.pending)
-        await decisions(group);
-      signal.throwIfAborted();
-
-      const result =
-        outcome === RECHECK ? { ...(lastObserved ?? RECHECK), workChanged: true as const } : outcome;
-      if (await suppressed(record, result === FOLLOW_LIMIT ? lastObserved : result))
-        return "suppressed";
-
-      if (
-        result === FOLLOW_LIMIT ||
-        (outcome === RECHECK && followingSince && now() - Date.parse(followingSince) >= limitMs)
-      ) {
+    function followTimeElapsed(since: string): boolean {
+      return now() - Date.parse(since) >= limitMs;
+    }
+    function latestMessage(result: FinishObservationResult): string | null {
+      return result.lastMessage ?? lastEnded?.lastMessage ?? null;
+    }
+    async function newerResultAfterWorkCheck(result: FinishObservationResult): Promise<boolean> {
+      if (!workChecked) {
+        if (result.workChanged && observation)
+          void readObservation(observation).catch(() => undefined);
+        await refreshWork();
+        workChecked = true;
+      }
+      if (!result.workChanged || work.length || !inflight) return false;
+      // Give a newer turn result already arriving during the probe precedence.
+      return Promise.race([
+        inflight.then(
+          () => true,
+          () => true,
+        ),
+        turn().then(() => false),
+      ]);
+    }
+    async function advanceFollow(
+      result: FinishObservationResult,
+    ): Promise<FinishNotice | undefined> {
+      if (!followingSince || !work.length || result.workChanged) return undefined;
+      const turns = followedTurns + 1;
+      let limit: string | undefined;
+      if (followTimeElapsed(followingSince)) limit = timeLimit;
+      else if (turns >= FOLLOW_LIMIT_TURNS) limit = `${FOLLOW_LIMIT_TURNS} more turns`;
+      if (limit) {
         return {
           reason: "is still working",
-          result: lastEnded ?? null,
-          work: pendingWork(record),
-          limit: timeLimit,
+          result: { ...result, lastMessage: latestMessage(result) },
+          work,
+          limit,
+          workDetails,
         };
       }
-      if (outcome === RECHECK && lastObserved?.status === "permission") return undefined;
-      if (result.workChanged && !followingSince) return undefined;
-
-      const reason = outcome === RECHECK && !lastObserved ? "finished" : reasonFor(result);
+      await saveProgress(watch.records, followingSince, turns);
+      followedTurns = turns;
+      return undefined;
+    }
+    async function finishNotice(
+      result: FinishObservationResult,
+      reason: FinishNotificationReason,
+      rechecked: boolean,
+    ): Promise<FinishNotice | undefined> {
       if (reason === "finished") {
-        if (!workChecked) {
-          if (result.workChanged && observation)
-            void readObservation(observation).catch(() => undefined);
-          await refreshWork();
-          workChecked = true;
-        }
-        if (result.workChanged && !work.length && inflight) {
-          // Give a newer turn result already arriving during the probe precedence.
-          const hasNews = await Promise.race([
-            inflight.then(() => true, () => true),
-            turn().then(() => false),
-          ]);
-          if (hasNews) return undefined;
-        }
-        if (followingSince && work.length && !result.workChanged) {
-          const turns = followedTurns + 1;
-          const limit =
-            now() - Date.parse(followingSince) >= limitMs
-              ? timeLimit
-              : turns >= FOLLOW_LIMIT_TURNS
-                ? `${FOLLOW_LIMIT_TURNS} more turns`
-                : undefined;
-          if (limit) {
-            const lastMessage = result.lastMessage ?? lastEnded?.lastMessage ?? null;
-            return {
-              reason: "is still working",
-              result: { ...result, lastMessage },
-              work,
-              limit,
-              workDetails,
-            };
-          }
-          await saveProgress(watch.records, followingSince, turns);
-          followedTurns = turns;
-        }
+        if (await newerResultAfterWorkCheck(result)) return undefined;
+        const limitNotice = await advanceFollow(result);
+        if (limitNotice) return limitNotice;
       }
-
       let notice: Notice | undefined;
-      if (outcome === RECHECK && !lastObserved) {
+      if (rechecked && !lastObserved) {
         if (!work.length) notice = { reason: "finished", result, work };
       } else {
         notice = await following.decide(result);
       }
-      if (outcome !== RECHECK) lastObserved = result;
+      if (!rechecked) lastObserved = result;
       if (reason === "finished" && !result.workChanged) {
-        lastEnded = { ...result, lastMessage: result.lastMessage ?? lastEnded?.lastMessage ?? null };
+        lastEnded = { ...result, lastMessage: latestMessage(result) };
       }
       if (!notice) return undefined;
       if (notice.reason === "ended its turn but is still working") {
@@ -581,13 +572,46 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       if (notice.reason !== "finished") return notice;
       const subscriptionEnds = Boolean(probe || followingSince);
       if (!result.workChanged) return { ...notice, subscriptionEnds };
-      const lastMessage = result.lastMessage ?? lastEnded?.lastMessage ?? null;
+      const lastMessage = latestMessage(result);
       return {
         ...notice,
         result: { ...result, lastMessage },
         subscriptionEnds,
         settledQuietly: lastMessage !== null && lastMessage === told ? "same reply" : "later reply",
       };
+    }
+    async function decide(
+      outcome: FollowOutcome,
+    ): Promise<FinishNotice | undefined | "suppressed"> {
+      // A queued follow-up cannot start until the current permission is answered.
+      // Its pending registration must not hold the running turn's checkpoint.
+      if (outcome === FOLLOW_LIMIT || outcome.status !== "permission" || watch.pending)
+        await decisions(group);
+      signal.throwIfAborted();
+
+      const rechecked = outcome === RECHECK;
+      const result = rechecked
+        ? { ...(lastObserved ?? RECHECK), workChanged: true as const }
+        : outcome;
+      if (await suppressed(record, result === FOLLOW_LIMIT ? lastObserved : result))
+        return "suppressed";
+
+      if (
+        result === FOLLOW_LIMIT ||
+        (rechecked && followingSince && followTimeElapsed(followingSince))
+      ) {
+        return {
+          reason: "is still working",
+          result: lastEnded ?? null,
+          work: pendingWork(record),
+          limit: timeLimit,
+        };
+      }
+      if (rechecked && lastObserved?.status === "permission") return undefined;
+      if (result.workChanged && !followingSince) return undefined;
+
+      const reason = rechecked && !lastObserved ? "finished" : reasonFor(result);
+      return finishNotice(result, reason, rechecked);
     }
     /** Handles one outcome. Returns true once the subscription has ended. */
     async function step(): Promise<boolean> {

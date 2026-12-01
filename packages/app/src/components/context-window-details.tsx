@@ -45,7 +45,9 @@ export function ContextWindowDetails({
   const costLabel = sessionCost
     ? t("contextWindow.sessionCost", { cost: sessionCost })
     : sessionCostLabel;
-  const providerReportsCost = sessionMetrics.some((metric) => metric.label.toLowerCase() === "cost");
+  const providerReportsCost = sessionMetrics.some(
+    (metric) => metric.label.toLowerCase() === "cost",
+  );
   return (
     <>
       <View style={styles.summary}>
@@ -65,9 +67,7 @@ export function ContextWindowDetails({
         ) : (
           <Text style={styles.detail}>{t("contextWindow.noData")}</Text>
         )}
-        {costLabel && !providerReportsCost ? (
-          <Text style={styles.detail}>{costLabel}</Text>
-        ) : null}
+        {costLabel && !providerReportsCost ? <Text style={styles.detail}>{costLabel}</Text> : null}
       </View>
       {sessionMetrics.length > 0 ? <MetricsList metrics={sessionMetrics} /> : null}
       <AgentUsage serverId={serverId} agentId={agentId} refreshable={refreshable} />

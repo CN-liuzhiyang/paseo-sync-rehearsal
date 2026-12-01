@@ -875,7 +875,6 @@ describe("Claude Fable 5.2 catalog", () => {
       "high",
       "xhigh",
       "max",
-      CLAUDE_ULTRACODE_THINKING_OPTION_ID,
     ]);
     expect(
       models[0].thinkingOptions?.filter((option) => option.isDefault).map((option) => option.id),
