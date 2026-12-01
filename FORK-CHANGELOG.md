@@ -9,6 +9,34 @@ starts a release, `###` starts a section, everything else is ordinary markdown.
 The version must match the tag exactly — `fork-v1.0.2` is `## 1.0.2` — or the
 sheet will not mark it as the one you are running.
 
+## 1.9.0 - 2026-12-01
+
+Carries upstream Paseo v0.18.1. The previous fork release, 1.8.0, was based on v0.16.2. [Upstream release notes](CHANGELOG.md)
+
+### Added
+
+- Open a remote workspace’s `localhost` services directly in Paseo Desktop. Start work in an existing worktree or create one from a branch or pull request.
+- Set notification preferences per device for agent, terminal, and plugin events. Plugins can send notifications and handle taps.
+- Save a system prompt on an agent profile and set host-wide instructions for generated workspace titles, branch names, commit messages, and pull requests.
+- View turn and session metrics for supported providers, along with Claude extra-usage spending and Codex individual spending limits and reset times.
+- Ask an agent to watch a pull or merge request for checks, reviews, and comments. View and stop heartbeats alongside other background work.
+
+### Improved
+
+- Select and archive multiple workspaces from the sidebar. Choose how Desktop handles updates, and enable Tailscale from host settings or setup.
+- Messages from other agents queue by default. Agents can also steer or interrupt an active turn. Schedule creation and updates support Archive on finish in the CLI and MCP tools.
+
+### Fixed
+
+- Android push notifications arrive promptly during Doze, Command Center results stay in order while typing, and composer slash and `@` suggestions recover after web overlays close.
+- GitLab merge request checks load when the pipeline runs in a fork, and idle ACP sessions reopen on the next message after their process exits.
+
+### Included fork commits
+
+- `f73ea1b67` and `4b8be46c9` integrated upstream v0.18.1 with the fork’s automations, delivery channels, workspace labels, and restored session usage.
+- `c6f6a5302` prevented duplicate session cost displays, let permission notices surface while follow-up messages are queued, and gave newer replies precedence when an agent finishes background work. It also updated plugin documentation for automation actions, events, and channels.
+- `ebc59328d` made repeated automation deletion requests safe to retry. Project-defined automations are removed through `source forget`.
+
 ## 1.8.0 - 2026-11-23
 
 Carries upstream v0.16.2, up from the previous fork release 1.7.0, whose upstream base was v0.15.4.
