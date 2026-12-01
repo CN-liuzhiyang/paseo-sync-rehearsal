@@ -38,7 +38,8 @@ const WORK = process.env.FORK_GUARD_WORK ?? "HEAD";
 // Reduced to 216/18100 on 2026-11-23 after the v0.16.2 sync removed an obsolete signing
 // backport and a comment-only patch. The remaining 216 files / 18086 lines include interface
 // adaptations and agent-loading assertions for restored usage; reduce as upstream absorbs them.
-const MAX_FILES = Number(process.env.FORK_GUARD_MAX_FILES ?? 216);
+// The v0.18.1 sync adds one slot for the shared cold Metro warmup fix.
+const MAX_FILES = Number(process.env.FORK_GUARD_MAX_FILES ?? 217);
 const MAX_LINES = Number(process.env.FORK_GUARD_MAX_LINES ?? 18100);
 
 // Paths that exist only because this is a fork. They never go upstream and
