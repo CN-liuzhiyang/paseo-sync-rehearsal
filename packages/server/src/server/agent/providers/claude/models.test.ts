@@ -9,6 +9,7 @@ import { ClaudeAgentClient } from "./agent.js";
 import { buildClaudeControls } from "./feature-definitions.js";
 import {
   CLAUDE_DISABLED_THINKING_OPTION_ID,
+  CLAUDE_ULTRACODE_THINKING_OPTION_ID,
   claudeManifestModelSupportsFastMode,
   normalizeClaudeManifestModelId,
   parseClaudeCodeVersion,
@@ -861,7 +862,9 @@ describe("Claude Fable 5.2 catalog", () => {
   });
 
   it("offers a single 1M model with medium default effort and always-on thinking", () => {
-    const models = getClaudeModels().filter((model) => model.id.startsWith("claude-fable-5-2"));
+    const models = getClaudeModels("2.1.321").filter((model) =>
+      model.id.startsWith("claude-fable-5-2"),
+    );
     expect(models).toHaveLength(1);
     expect(models[0]).toMatchObject({
       id: "claude-fable-5-2",
@@ -875,8 +878,10 @@ describe("Claude Fable 5.2 catalog", () => {
       "high",
       "xhigh",
       "max",
-      CLAUDE_ULTRACODE_THINKING_OPTION_ID,
     ]);
+    expect(models[0].thinkingOptions?.find((option) => option.id === "xhigh")?.metadata).toEqual({
+      replacesThinkingOptionId: CLAUDE_ULTRACODE_THINKING_OPTION_ID,
+    });
     expect(
       models[0].thinkingOptions?.filter((option) => option.isDefault).map((option) => option.id),
     ).toEqual(["medium"]);
