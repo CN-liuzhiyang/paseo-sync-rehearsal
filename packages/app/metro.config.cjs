@@ -2,6 +2,9 @@ const { getDefaultConfig } = require("expo/metro-config");
 const { resolve } = require("metro-resolver");
 const path = require("path");
 
+// Cold CI bundles can exhaust the default heap in Metro's transform workers.
+if (process.env.CI) process.env.NODE_OPTIONS ??= "--max-old-space-size=4096";
+
 const projectRoot = __dirname;
 const appNodeModulesRoot = path.resolve(projectRoot, "node_modules");
 const appSrcRoot = path.resolve(projectRoot, "src");

@@ -3,15 +3,21 @@ import { HostObservationError } from "../host-operations/index.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, test } from "vitest";
+import pino from "pino";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { formatAgentMessage, parseAgentMessage } from "../agent-messages/envelope.js";
 import type { WaitForFinishResult } from "@getpaseo/client/internal/daemon-client";
+import type { AgentManager } from "../agent-manager.js";
 import type { AgentMessageDelivery } from "../agent-messages/index.js";
 import { buildStoredAgentPayload } from "../agent-projections.js";
 import { createTestLogger } from "../../../test-utils/test-logger.js";
 import {
+  createChildActivity,
   createFinishSubscriptions,
   createJsonFinishSubscriptionStore,
+  FOLLOW_LIMIT_MS,
+  FOLLOW_LIMIT_TURNS,
+  type ChildActivity,
   type FinishObservation,
   type FinishSubscription,
   type FinishSubscriptions,
@@ -98,7 +104,12 @@ async function scenario(
   directory?: string,
   removalFailures = 0,
   retryDelayMs = 1,
-  followLimitMs?: number,
+  options: Partial<
+    Pick<
+      Parameters<typeof createFinishSubscriptions>[0],
+      "childActivity" | "followLimitMs" | "logger" | "now" | "recheckIntervalMs"
+    >
+  > = {},
 ) {
   const home = directory ?? (await mkdtemp(join(tmpdir(), "finish-recovery-")));
   if (!directory) homes.push(home);
@@ -125,7 +136,7 @@ async function scenario(
     serverId: "origin",
     logger: createTestLogger(),
     retryDelayMs,
-    ...(followLimitMs === undefined ? {} : { followLimitMs }),
+    ...options,
   });
   services.push(service);
   await service.start();
@@ -141,6 +152,11 @@ async function scenario(
   };
 }
 const intent = { callerAgentId: "parent", childAgentId: "child" };
+const settled: ChildActivity = {
+  running: false,
+  providerBackgroundWork: false,
+  queuedMessages: false,
+};
 function outcome(
   status: "idle" | "running" | "closed" | "error" = "closed",
   childAgentId = "child",
@@ -561,10 +577,13 @@ test("an undispatched follow-up does not block the running child's permission no
 });
 
 describe("a child that ends its turn while it is still working", () => {
-  async function following(state: Awaited<ReturnType<typeof scenario>>) {
+  async function following(
+    state: Awaited<ReturnType<typeof scenario>>,
+    work: PendingWork[] = ["background work"],
+  ) {
     await state.service.register(intent);
     await until(() => state.observation.waits.length === 1);
-    state.observation.work.set("child", ["background work"]);
+    state.observation.work.set("child", work);
     state.observation.waits[0]!.result.resolve(outcome("idle", "child", "Waiting for the build"));
     await until(() => state.delivery.prompts.length === 1);
     state.delivery.acknowledgments[0]!.resolve("steered");
@@ -614,6 +633,18 @@ describe("a child that ends its turn while it is still working", () => {
     expect(state.delivery.prompts[1]).toContain("finished.");
   });
 
+  test("sends finished when its work drains while it is idle, without another turn", async () => {
+    const state = await scenario();
+    await following(state);
+    state.observation.work.set("child", []);
+    state.observation.waits[1]!.result.resolve({
+      ...outcome("idle", "child", "Waiting for the build"),
+      workChanged: true,
+    });
+    await until(() => state.delivery.prompts.length === 2);
+    expect(state.delivery.prompts[1]).toContain("Agent child (Child) finished.");
+  });
+
   test("sends the latest reply when work drains while the child is idle", async () => {
     const state = await scenario();
     await following(state);
@@ -642,6 +673,24 @@ describe("a child that ends its turn while it is still working", () => {
     state.observation.waits[1]!.result.resolve(outcome("idle"));
     await until(() => state.delivery.prompts.length === 1);
     expect(state.delivery.prompts[0]).toContain("finished.");
+    expect(state.delivery.prompts[0]).not.toContain("This finish subscription has ended.");
+  });
+
+  test("restart while following neither repeats the notice nor loses the final finish", async () => {
+    const first = await scenario();
+    await following(first);
+    await first.service.close();
+    const restarted = await scenario(first.home);
+    await until(() => restarted.observation.waits.length === 1);
+    restarted.observation.work.set("child", ["queued messages"]);
+    restarted.observation.waits[0]!.result.resolve(outcome("idle", "child", "Still waiting"));
+    await until(() => restarted.observation.waits.length === 2);
+    expect(restarted.delivery.prompts).toEqual([]);
+    restarted.observation.work.set("child", []);
+    restarted.observation.waits[1]!.result.resolve(outcome("idle", "child", "FINAL"));
+    await until(() => restarted.delivery.prompts.length === 1);
+    expect(restarted.delivery.prompts[0]).toContain("finished.");
+    expect(restarted.delivery.prompts[0]).toContain("FINAL");
   });
 
   test.each([true, false])(
@@ -696,7 +745,8 @@ describe("a child that ends its turn while it is still working", () => {
   });
 
   test("local work for a matching agent ID does not extend a remote subscription", async () => {
-    const state = await scenario();
+    const childActivity = vi.fn(async () => ({ ...settled, providerBackgroundWork: true }));
+    const state = await scenario(undefined, 0, 1, { childActivity });
     state.observation.work.set("child", ["background work"]);
     await state.service.register({ ...intent, serverId: "remote" });
     await until(() => state.observation.waits.length === 1);
@@ -707,6 +757,7 @@ describe("a child that ends its turn while it is still working", () => {
     expect(parseAgentMessage(state.delivery.enqueued[0]!)).toMatchObject({
       source: { serverId: "remote", event: "finished" },
     });
+    expect(childActivity).not.toHaveBeenCalled();
     state.delivery.acknowledgments[0]!.resolve("steered");
     await expect.poll(async () => (await state.store.list()).length).toBe(0);
   });
@@ -817,7 +868,7 @@ describe("a child that ends its turn while it is still working", () => {
   });
 
   test("stops following at the follow limit and says the child is still working", async () => {
-    const state = await scenario(undefined, 0, 1, 50);
+    const state = await scenario(undefined, 0, 1, { followLimitMs: 50 });
     await following(state);
     await until(() => state.delivery.prompts.length === 2);
     expect(state.delivery.prompts[1]).toContain("Agent child (Child) is still working");
@@ -828,17 +879,21 @@ describe("a child that ends its turn while it is still working", () => {
   });
 
   test("a recovered follow expires without another child event", async () => {
+    const now = Date.parse("2026-10-29T00:00:00Z");
     const first = await scenario();
     await first.store.put({
       ...intent,
       id: "expired",
-      followingSince: "2026-01-01T00:00:00.000Z",
+      followingSince: new Date(now - FOLLOW_LIMIT_MS - 1).toISOString(),
     });
     await first.service.close();
-    const restarted = await scenario(first.home, 0, 1, 50);
+    const restarted = await scenario(first.home, 0, 1, { now: () => now });
     await until(() => restarted.observation.waits.length === 1);
     await until(() => restarted.delivery.prompts.length === 1);
     expect(restarted.delivery.prompts[0]).toContain("This finish subscription has ended");
+    expect(restarted.delivery.prompts[0]).toContain("stopped following the child after 24 hours");
+    expect(restarted.delivery.prompts[0]).toContain("No reply was recorded");
+    expect(restarted.delivery.prompts[0]).toContain("get_agent_activity");
     expect(restarted.delivery.prompts[0]).not.toContain("<agent-response>");
     expect(parseAgentMessage(restarted.delivery.enqueued[0]!)).toMatchObject({
       source: { event: "message" },
@@ -848,12 +903,183 @@ describe("a child that ends its turn while it is still working", () => {
   });
 
   test("errors while following end the subscription as they do today", async () => {
-    const state = await scenario();
+    const state = await scenario(undefined, 0, 1, {
+      childActivity: async () => ({ ...settled, providerBackgroundWork: true }),
+    });
     await following(state);
     state.observation.waits[1]!.result.resolve(outcome("error"));
     await until(() => state.delivery.prompts.length === 2);
     expect(state.delivery.prompts[1]).toContain("errored");
     state.delivery.acknowledgments[1]!.resolve("steered");
     await expect.poll(async () => (await state.store.list()).length).toBe(0);
+  });
+
+  test.each([
+    [null, "The reply you already received", "Waiting for the build"],
+    ["A later reply", "which you have not received yet", "A later reply"],
+  ])("rechecks an idle child when provider work drains (%s)", async (later, guidance, reply) => {
+    let providerBackgroundWork = true;
+    const state = await scenario(undefined, 0, 1, {
+      childActivity: async () => ({ ...settled, providerBackgroundWork }),
+      recheckIntervalMs: 5,
+    });
+    await following(state, []);
+    expect(state.delivery.prompts[0]).toContain("possible background work");
+    expect(state.delivery.prompts[0]).toContain("provider reports unfinished background tasks");
+    if (later) {
+      state.observation.waits[1]!.result.resolve(outcome("idle", "child", later));
+      await until(() => state.observation.waits.length === 3);
+    }
+    expect(state.delivery.prompts).toHaveLength(1);
+    providerBackgroundWork = false;
+    await until(() => state.delivery.prompts.length === 2);
+    expect(state.delivery.prompts[1]).toContain(
+      "background work has ended and it did not start a new turn",
+    );
+    expect(state.delivery.prompts[1]).toContain(guidance);
+    expect(state.delivery.prompts[1]).toContain(`<agent-response>\n${reply}\n</agent-response>`);
+    expect(state.delivery.prompts[1]).toContain("This finish subscription has ended.");
+    expect(state.observation.waits).toHaveLength(later ? 3 : 2);
+    state.delivery.acknowledgments[1]!.resolve("steered");
+    await expect.poll(async () => (await state.store.list()).length).toBe(0);
+  });
+
+  test("rechecks stay quiet for queued messages and a running turn", async () => {
+    const activity = { ...settled, queuedMessages: true };
+    const childActivity = vi.fn(async () => ({ ...activity }));
+    const state = await scenario(undefined, 0, 1, { childActivity, recheckIntervalMs: 5 });
+    await following(state, []);
+    expect(state.delivery.prompts[0]).toContain("The runtime reported: has queued messages.");
+    await until(() => childActivity.mock.calls.length >= 3);
+    expect(state.delivery.prompts).toHaveLength(1);
+
+    const queuedChecks = childActivity.mock.calls.length;
+    Object.assign(activity, { queuedMessages: false, running: true });
+    await until(() => childActivity.mock.calls.length >= queuedChecks + 2);
+    expect(state.delivery.prompts).toHaveLength(1);
+    expect(await state.store.list()).toHaveLength(1);
+  });
+
+  test("a terminal result arriving during a recheck supplies the final reply", async () => {
+    const probe = deferred<ChildActivity>();
+    const childActivity = vi
+      .fn(async () => settled)
+      .mockResolvedValueOnce({ ...settled, providerBackgroundWork: true })
+      .mockImplementationOnce(() => probe.promise);
+    const state = await scenario(undefined, 0, 1, { childActivity, recheckIntervalMs: 5 });
+    await following(state, []);
+    await until(() => childActivity.mock.calls.length === 2);
+    state.observation.waits[1]!.result.resolve(outcome("idle", "child", "Final reply"));
+    probe.resolve(settled);
+    await until(() => state.delivery.prompts.length === 2);
+    expect(state.delivery.prompts[1]).toContain("finished.");
+    expect(state.delivery.prompts[1]).toContain("Final reply");
+    expect(state.delivery.prompts[1]).not.toContain("did not start a new turn");
+    expect(state.delivery.prompts[1]).not.toContain("Waiting for the build");
+  });
+
+  test("a failed provider inventory yields an interim notice and keeps following", async () => {
+    const idleChild = {
+      lifecycle: "idle",
+      session: {
+        canStopRuntime: async () => {
+          throw new Error("Provider unavailable");
+        },
+      },
+    };
+    const childActivity = createChildActivity({
+      agentManager: {
+        getAgent: () => idleChild as unknown as ReturnType<AgentManager["getAgent"]>,
+      },
+      messages: () => ({ hasPending: () => false }) as AgentMessageDelivery,
+      logger: createTestLogger(),
+    });
+    const state = await scenario(undefined, 0, 1, { childActivity });
+    await following(state, []);
+    expect(state.delivery.prompts[0]).toContain("This is not its final reply");
+    expect(state.delivery.prompts[0]).toContain("its background state could not be read");
+    expect(state.delivery.prompts[0]).not.toContain("This finish subscription has ended.");
+    expect(await state.store.list()).toHaveLength(1);
+  });
+
+  test("an activity exception keeps following and logs each failure and recovery once", async () => {
+    const lines: Array<{ level: number; msg: string }> = [];
+    const logger = pino({ level: "info" }, { write: (line) => lines.push(JSON.parse(line)) });
+    let failing = true;
+    const childActivity = vi.fn(async () => {
+      if (failing) throw new Error("Activity unavailable");
+      return { ...settled, providerBackgroundWork: true };
+    });
+    const state = await scenario(undefined, 0, 1, { childActivity, recheckIntervalMs: 5, logger });
+    await following(state, []);
+    expect(state.delivery.prompts[0]).toContain("its background state could not be read");
+    const failures = () =>
+      lines.filter(({ msg }) => msg === "Could not tell whether the child settled");
+    const recoveries = () =>
+      lines.filter(({ msg }) => msg === "Can tell whether the child settled again");
+    await until(() => childActivity.mock.calls.length >= 5);
+    expect(failures()).toHaveLength(1);
+    expect(recoveries()).toHaveLength(0);
+    failing = false;
+    const failedChecks = childActivity.mock.calls.length;
+    await until(() => childActivity.mock.calls.length >= failedChecks + 3);
+    expect(recoveries()).toHaveLength(1);
+    failing = true;
+    await until(() => failures().length === 2);
+    expect(state.delivery.prompts).toHaveLength(1);
+  });
+
+  test("idle rechecks enforce the time limit and include the last reply", async () => {
+    let now = Date.parse("2026-10-29T00:00:00Z");
+    const state = await scenario(undefined, 0, 1, {
+      childActivity: async () => ({ ...settled, providerBackgroundWork: true }),
+      recheckIntervalMs: 5,
+      now: () => now,
+    });
+    await following(state, []);
+    now += FOLLOW_LIMIT_MS + 1;
+    await until(() => state.delivery.prompts.length === 2);
+    expect(state.delivery.prompts[1]).toContain("stopped following the child after 24 hours");
+    expect(state.delivery.prompts[1]).toContain("ended without a final reply");
+    expect(state.delivery.prompts[1]).toContain("Waiting for the build");
+  });
+
+  test("a recovered follow honors the persisted turn limit", async () => {
+    const first = await scenario();
+    await first.store.put({
+      ...intent,
+      id: "near-limit",
+      followingSince: new Date().toISOString(),
+      followedTurns: FOLLOW_LIMIT_TURNS - 1,
+    });
+    await first.service.close();
+    const state = await scenario(first.home, 0, 1, {
+      childActivity: async () => ({ ...settled, providerBackgroundWork: true }),
+    });
+    await until(() => state.observation.waits.length === 1);
+    state.observation.waits[0]!.result.resolve(outcome("idle", "child", "Still waiting"));
+    await until(() => state.delivery.prompts.length === 1);
+    expect(state.delivery.prompts[0]).toContain(
+      `stopped following the child after ${FOLLOW_LIMIT_TURNS} more turns`,
+    );
+    expect(state.delivery.prompts[0]).toContain("ended without a final reply");
+    expect(state.delivery.prompts[0]).toContain("Still waiting");
+    state.delivery.acknowledgments[0]!.resolve("steered");
+    await expect.poll(async () => (await state.store.list()).length).toBe(0);
+  });
+
+  test("a recovered follow reports a child that settled during downtime", async () => {
+    const first = await scenario();
+    await first.store.put({ ...intent, id: "following", followingSince: new Date().toISOString() });
+    await first.service.close();
+    const state = await scenario(first.home, 0, 1, { childActivity: async () => settled });
+    await until(() => state.observation.waits.length === 1);
+    state.observation.waits[0]!.result.resolve(
+      outcome("idle", "child", "Finished during downtime"),
+    );
+    await until(() => state.delivery.prompts.length === 1);
+    expect(state.delivery.prompts[0]).toContain("Agent child (Child) finished.");
+    expect(state.delivery.prompts[0]).toContain("Finished during downtime");
+    expect(state.delivery.prompts[0]).toContain("This finish subscription has ended.");
   });
 });
