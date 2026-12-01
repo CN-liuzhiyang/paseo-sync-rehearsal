@@ -798,7 +798,15 @@ test("a scheduled heartbeat opens a separate turn without reopening the previous
     expect(remaining.error).toBeNull();
     expect(remaining.schedules.map((schedule) => schedule.id)).not.toContain(scheduleId);
   } finally {
-    if (scheduleId) await schedules.scheduleDelete({ id: scheduleId });
-    await agent.cleanup();
+    try {
+      if (scheduleId) {
+        const { schedules: remaining } = await schedules.scheduleList();
+        if (remaining.some((schedule) => schedule.id === scheduleId)) {
+          await schedules.scheduleDelete({ id: scheduleId });
+        }
+      }
+    } finally {
+      await agent.cleanup();
+    }
   }
 });

@@ -35,6 +35,12 @@ import type { AgentAttachment } from "@getpaseo/protocol/messages";
 import { buildAgentPrompt, renderPromptAttachmentAsText } from "../../prompt-attachments.js";
 import { applyProviderOptionsPatch } from "../../option-controls.js";
 import { mergeProviderOptions } from "../../provider-options.js";
+import { buildClaudeControls } from "./feature-definitions.js";
+import {
+  claudeManifestModelSupportsFastMode,
+  resolveClaudeDisabledThinkingForModel,
+} from "./model-manifest.js";
+import { findClaudeModel, getClaudeContextWindowMaxTokens, getClaudeModels } from "./models.js";
 
 interface TestClaudeSession {
   translateMessageToEvents(message: SDKMessage): Promise<AgentStreamEvent[]>;
@@ -427,6 +433,89 @@ describe("convertClaudeHistoryEntry", () => {
 // NOTE: Turn handoff integration tests are covered by the daemon E2E test:
 // "interrupting message should produce coherent text without garbling from race condition"
 // in daemon.e2e.test.ts which exercises the full flow through the WebSocket API.
+
+describe("Claude Fable 5.2 catalog", () => {
+  test.each([
+    ["2.1.320", false],
+    ["2.1.321", true],
+  ])("gates the served catalog on Claude Code %s", async (version, available) => {
+    const configDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-claude-fable-catalog-"));
+    try {
+      const client = new ClaudeAgentClient({
+        logger: createTestLogger(),
+        resolveVersion: async () => version,
+        discoverModels: async () => [],
+        runtimeSettings: { env: { CLAUDE_CONFIG_DIR: configDir } },
+      });
+      const { models } = await client.fetchCatalog({
+        scope: "workspace",
+        cwd: configDir,
+        force: true,
+      });
+      expect(models.some((model) => model.id === "claude-fable-5-2")).toBe(available);
+      expect(models.filter((model) => model.isDefault).map((model) => model.id)).toEqual([
+        "claude-opus-5-5",
+      ]);
+    } finally {
+      await fs.rm(configDir, { recursive: true, force: true });
+    }
+  });
+
+  test.each([
+    "claude-fable-5-2",
+    "claude-fable-5-2[1m]",
+    "claude-fable-5-2-20261110",
+    "claude-fable-5-2-20261110[1m]",
+    "Fable 5.2",
+    "openrouter/anthropic/claude-fable-5-2",
+    "us.anthropic.claude-fable-5-2-20261110-v1:0",
+  ])("preserves Fable 5.2 identity for %s", (id) => {
+    expect(findClaudeModel(id)?.id).toBe("claude-fable-5-2");
+    expect(getClaudeContextWindowMaxTokens(id)).toBe(1_000_000);
+  });
+
+  test("offers Fast for first-party Fable 5.2 without granting it to gateways or older Fable", () => {
+    expect(buildClaudeControls("claude-fable-5-2")).toEqual([
+      {
+        type: "toggle",
+        key: "fast_mode",
+        label: "Fast",
+        description: "Lower latency responses at higher token cost",
+        tooltip: "Toggle fast mode",
+        icon: "zap",
+      },
+    ]);
+    expect(claudeManifestModelSupportsFastMode("claude-fable-5-2-20261110")).toBe(true);
+    expect(buildClaudeControls("openrouter/anthropic/claude-fable-5-2")).toEqual([]);
+    expect(buildClaudeControls("claude-fable-5-1")).toEqual([]);
+    expect(buildClaudeControls("claude-fable-5")).toEqual([]);
+  });
+
+  test("offers a single 1M model with medium default effort and always-on thinking", () => {
+    const models = getClaudeModels().filter((model) => model.id.startsWith("claude-fable-5-2"));
+    expect(models).toHaveLength(1);
+    expect(models[0]).toMatchObject({
+      id: "claude-fable-5-2",
+      label: "Fable 5.2",
+      contextWindowMaxTokens: 1_000_000,
+      defaultThinkingOptionId: "medium",
+    });
+    expect(models[0].thinkingOptions?.map((option) => option.id)).toEqual([
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+    ]);
+    expect(
+      models[0].thinkingOptions?.filter((option) => option.isDefault).map((option) => option.id),
+    ).toEqual(["medium"]);
+    expect(resolveClaudeDisabledThinkingForModel("claude-fable-5-2")).toEqual({
+      supported: false,
+      fallbackThinkingOptionId: "medium",
+    });
+  });
+});
 
 describe("ClaudeAgentClient.fetchCatalog", () => {
   const logger = createTestLogger();
