@@ -3157,7 +3157,9 @@ function createToolCatalog(
           archiveOnFinish: z
             .boolean()
             .optional()
-            .describe("Archive the agent and any workspace created for each later run when it ends."),
+            .describe(
+              "Archive the agent and any workspace created for each later run when it ends.",
+            ),
           expiresIn: scheduleDurationInputSchema
             .optional()
             .describe("New relative expiry duration (for example: 1h, 2d)."),

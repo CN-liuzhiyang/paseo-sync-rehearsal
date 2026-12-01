@@ -188,7 +188,10 @@ export function ContextWindowMeter({
     }),
     [percentage],
   );
-  const sessionCost = { totalCostUsd: totalCostUsd ?? undefined, costSource, hasUnknownModelCost };
+  const sessionCost = useMemo(
+    () => ({ totalCostUsd: totalCostUsd ?? undefined, costSource, hasUnknownModelCost }),
+    [totalCostUsd, costSource, hasUnknownModelCost],
+  );
   const containerStyle = geometry.containerStyle;
   const pressableStyle = useCallback(
     ({ pressed }: PressableStateCallbackType) => [containerStyle, pressed && styles.pressed],

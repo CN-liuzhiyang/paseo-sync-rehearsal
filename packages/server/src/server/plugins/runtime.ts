@@ -1629,7 +1629,15 @@ export class PluginRuntime {
       void this.handleNotificationSend(loaded, message);
       return;
     }
-    if (message.type !== "result" && message.type !== "error") return;
+    if (message.type === "result" || message.type === "error") {
+      this.settleChildRequest(loaded, message);
+    }
+  }
+
+  private settleChildRequest(
+    loaded: LoadedPlugin,
+    message: Extract<PluginProcessMessage, { type: "result" | "error" }>,
+  ): void {
     const pending = loaded.pending.get(message.requestId);
     if (!pending) return;
     loaded.pending.delete(message.requestId);

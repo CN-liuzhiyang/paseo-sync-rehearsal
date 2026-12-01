@@ -408,6 +408,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         (result) => {
           observed.value = result;
           observed.ready = true;
+          return result;
         },
         () => {
           observed.ready = true;
@@ -496,44 +497,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       if (!notified) recheckCallerOf(watch);
       return true;
     }
-    async function decide(outcome: FollowOutcome): Promise<FollowNotice | undefined | "suppressed"> {
-      // A queued follow-up cannot start until the current permission is answered.
-      // Its pending registration must not hold the running turn's checkpoint.
-      if (outcome === FOLLOW_LIMIT || outcome.status !== "permission" || watch.pending)
-        await decisions(group);
-      signal.throwIfAborted();
-      if (await suppressed(record, outcome === FOLLOW_LIMIT ? lastEnded : outcome))
-        return "suppressed";
-      if (outcome === FOLLOW_LIMIT) {
-        work = pendingWork(record);
-        const notice = await following.decide(outcome);
-        const limit = limitMs === FOLLOW_LIMIT_MS ? "24 hours" : undefined;
-        return notice && { ...notice, result: lastEnded ?? notice.result, limit };
-      }
-
-      const reason = reasonFor(outcome);
-      if (reason !== "finished") {
-        waitingForPermission = reason === "needs permission";
-        return following.decide(outcome);
-      }
-      if (outcome.workChanged && (!followingSince || waitingForPermission)) return undefined;
-      waitingForPermission = false;
-      const recheckRead =
-        outcome.workChanged && probe && observation ? readObservation(observation) : undefined;
-      const activity = await readActivity();
-      signal.throwIfAborted();
-
-      // A real turn or permission that arrived during a probe takes precedence over a recheck.
-      if (recheckRead) {
-        const hasNews =
-          recheckRead.ready ||
-          (await Promise.race([
-            recheckRead.result.then(() => true, () => true),
-            turn().then(() => false),
-          ]));
-        if (hasNews) return undefined;
-      }
-
+    function updatePendingWork(activity: ChildActivity | undefined): string[] {
       const pending = new Set(pendingWork(record));
       const unsettled: string[] = [];
       if (activity?.running) {
@@ -553,7 +517,13 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       )
         pending.add("possible background work");
       work = [...pending];
+      return unsettled;
+    }
 
+    async function decideAfterActivity(
+      outcome: FinishObservationResult,
+      unsettled: string[],
+    ): Promise<FollowNotice | undefined> {
       const wasFollowing = followingSince !== undefined;
       if (!outcome.workChanged || outcome.lastMessage !== null) {
         lastEnded = {
@@ -582,19 +552,72 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         told = outcome.lastMessage;
         return { ...notice, unsettled };
       }
+      return finishNotice(notice, decidedOutcome, wasFollowing);
+    }
+
+    function finishNotice(
+      notice: FollowNotice | undefined,
+      outcome: FinishObservationResult,
+      wasFollowing: boolean,
+    ): FollowNotice | undefined {
       if (notice?.reason === "finished" && (wasFollowing || probe)) {
-        const reply = decidedOutcome.lastMessage;
-        return {
-          ...notice,
-          settledQuietly: outcome.workChanged
-            ? reply && reply === told
-              ? "same reply"
-              : "later reply"
-            : undefined,
-          subscriptionEnds: true,
-        };
+        let settledQuietly: FollowNotice["settledQuietly"];
+        if (outcome.workChanged) {
+          const reply = outcome.lastMessage;
+          settledQuietly = reply && reply === told ? "same reply" : "later reply";
+        }
+        return { ...notice, settledQuietly, subscriptionEnds: true };
       }
       return notice;
+    }
+
+    async function decideFinished(
+      outcome: FinishObservationResult,
+    ): Promise<FollowNotice | undefined> {
+      if (outcome.workChanged && (!followingSince || waitingForPermission)) return undefined;
+      waitingForPermission = false;
+      const recheckRead =
+        outcome.workChanged && probe && observation ? readObservation(observation) : undefined;
+      const activity = await readActivity();
+      signal.throwIfAborted();
+
+      // A real turn or permission that arrived during a probe takes precedence over a recheck.
+      if (recheckRead) {
+        const hasNews =
+          recheckRead.ready ||
+          (await Promise.race([
+            recheckRead.result.then(
+              () => true,
+              () => true,
+            ),
+            turn().then(() => false),
+          ]));
+        if (hasNews) return undefined;
+      }
+      return decideAfterActivity(outcome, updatePendingWork(activity));
+    }
+
+    async function decide(
+      outcome: FollowOutcome,
+    ): Promise<FollowNotice | undefined | "suppressed"> {
+      // A queued follow-up cannot start until the current permission is answered.
+      // Its pending registration must not hold the running turn's checkpoint.
+      if (outcome === FOLLOW_LIMIT || outcome.status !== "permission" || watch.pending)
+        await decisions(group);
+      signal.throwIfAborted();
+      if (await suppressed(record, outcome === FOLLOW_LIMIT ? lastEnded : outcome))
+        return "suppressed";
+      if (outcome === FOLLOW_LIMIT) {
+        work = pendingWork(record);
+        const notice = await following.decide(outcome);
+        const limit = limitMs === FOLLOW_LIMIT_MS ? "24 hours" : undefined;
+        return notice && { ...notice, result: lastEnded ?? notice.result, limit };
+      }
+
+      const reason = reasonFor(outcome);
+      if (reason === "finished") return decideFinished(outcome);
+      waitingForPermission = reason === "needs permission";
+      return following.decide(outcome);
     }
     /** Handles one outcome. Returns true once the subscription has ended. */
     async function step(): Promise<boolean> {

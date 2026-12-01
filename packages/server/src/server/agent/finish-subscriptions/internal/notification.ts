@@ -58,6 +58,34 @@ export interface FinishNotificationBodyInput {
   subscriptionEnds?: boolean;
 }
 
+function appendFollowDetails(sections: string[], params: FinishNotificationBodyInput): void {
+  if (params.reason === "is still working") {
+    const limit = params.limit
+      ? `The subscription stopped following the child after ${params.limit}. `
+      : "";
+    const reply = params.lastAssistantMessage?.trim()
+      ? "Its last recorded reply is below."
+      : "No reply was recorded for it.";
+    sections.push(
+      `${limit}This finish subscription has ended without a final reply. ${reply} Use \`get_agent_status\` or \`get_agent_activity\` to check on it.`,
+    );
+  }
+  if (!params.settledQuietly) return;
+
+  const settled = "Its background work has ended and it did not start a new turn.";
+  if (!params.lastAssistantMessage?.trim()) {
+    sections.push(
+      `${settled} No reply was recorded for it. Use get_agent_activity to see what it did.`,
+    );
+    return;
+  }
+  const reply =
+    params.settledQuietly === "same reply"
+      ? 'The reply you already received (marked "not its final reply") is its last reply. It is repeated below.'
+      : "Its last reply, which you have not received yet, is below.";
+  sections.push(`${settled} ${reply}`);
+}
+
 export function formatFinishNotificationBody(params: FinishNotificationBodyInput): string {
   if (params.reason === "host unreachable" || params.reason === "host removed") {
     const host =
@@ -79,26 +107,7 @@ export function formatFinishNotificationBody(params: FinishNotificationBodyInput
     if (params.unsettled?.length)
       sections.push(`The runtime reported: ${params.unsettled.join(", ")}.`);
   }
-  if (params.reason === "is still working") {
-    const limit = params.limit
-      ? `The subscription stopped following the child after ${params.limit}. `
-      : "";
-    const reply = params.lastAssistantMessage?.trim()
-      ? "Its last recorded reply is below."
-      : "No reply was recorded for it.";
-    sections.push(
-      `${limit}This finish subscription has ended without a final reply. ${reply} Use \`get_agent_status\` or \`get_agent_activity\` to check on it.`,
-    );
-  }
-  if (params.settledQuietly) {
-    const settled = "Its background work has ended and it did not start a new turn.";
-    const reply = !params.lastAssistantMessage?.trim()
-      ? "No reply was recorded for it. Use get_agent_activity to see what it did."
-      : params.settledQuietly === "same reply"
-        ? 'The reply you already received (marked "not its final reply") is its last reply. It is repeated below.'
-        : "Its last reply, which you have not received yet, is below.";
-    sections.push(`${settled} ${reply}`);
-  }
+  appendFollowDetails(sections, params);
   if (params.reason === "needs permission" && params.permissionRequest) {
     sections.push(
       "Respond with `respond_to_permission` using the `agentId` and `requestId` below.",
