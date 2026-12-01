@@ -1,6 +1,7 @@
 import type { PluginScreenParams, PluginSurfaceProps } from "@getpaseo/plugin/client";
 import type { NavigateToWorkspaceInput } from "@/stores/navigation-active-workspace-store";
 import { FOCUSED_PANE_PLACEMENT } from "@/stores/workspace-layout-actions";
+import { parseServerIdFromPathname } from "@/utils/host-routes";
 import { isHttpUrl } from "@/utils/http-url";
 import {
   createWorkspaceFileTabTarget,
@@ -10,10 +11,12 @@ import { parsePluginScreenParams } from "./routes";
 
 interface HostNavigationOwner {
   browserAvailable: boolean;
-  openAgent(input: { serverId: string; agentId: string }): void;
-  openWorkspace(input: NavigateToWorkspaceInput): void;
+  isHostRegistered(serverId: string): boolean;
+  openAgent(input: { serverId: string; agentId: string }): string;
+  openWorkspace(input: NavigateToWorkspaceInput): string;
   resolveWorkspace(input: { serverId: string; workspaceId: string }): string | null;
   createBrowser(input: { initialUrl: string }): { browserId: string };
+  focusHost(serverId: string): void;
   showError(message: string): void;
   hasPluginScreen(input: { serverId: string; pluginId: string; screenId: string }): boolean;
   openPluginScreen(input: {
@@ -28,20 +31,33 @@ export function createPluginHostNavigation(
   serverId: string,
   owner: HostNavigationOwner,
 ): NonNullable<PluginSurfaceProps["navigation"]> {
+  const focusRouteHost = (route: string) => {
+    const destinationServerId = parseServerIdFromPathname(route);
+    if (destinationServerId && owner.isHostRegistered(destinationServerId)) {
+      owner.focusHost(destinationServerId);
+    }
+  };
+
   return {
-    openAgent: ({ agentId, serverId: targetServerId }) =>
-      owner.openAgent({ serverId: targetServerId ?? serverId, agentId }),
-    openWorkspace: ({ workspaceId, serverId: targetServerId }) =>
-      owner.openWorkspace({ serverId: targetServerId ?? serverId, workspaceId }),
+    supportsFocusHost: true,
+    openAgent: ({ agentId, serverId: targetServerId, focusHost }) => {
+      const route = owner.openAgent({ serverId: targetServerId ?? serverId, agentId });
+      if (focusHost) focusRouteHost(route);
+    },
+    openWorkspace: ({ workspaceId, serverId: targetServerId, focusHost }) => {
+      const route = owner.openWorkspace({ serverId: targetServerId ?? serverId, workspaceId });
+      if (focusHost) focusRouteHost(route);
+    },
     // Same placement as the core Commits list: the user is working in the
     // focused pane, so the diff lands there rather than beside the plugin panel.
-    openCommitDiff: ({ workspaceId, sha, serverId: targetServerId }) =>
+    openCommitDiff: ({ workspaceId, sha, serverId: targetServerId }) => {
       owner.openWorkspace({
         serverId: targetServerId ?? serverId,
         workspaceId,
         target: { kind: "commit_diff", sha },
         placement: FOCUSED_PANE_PLACEMENT,
-      }),
+      });
+    },
     // The file tab the core Files panel opens, in the focused pane like the commit diff above.
     openFile: ({ workspaceId, path, serverId: targetServerId }) => {
       const location = normalizeWorkspaceFileLocation({

@@ -1,8 +1,12 @@
 import { Text, View } from "react-native";
 import { StyleSheet } from "react-native-unistyles";
 import { useTranslation } from "react-i18next";
+import type { AgentMetric, AgentUsage as SessionUsage } from "@getpaseo/protocol/agent-types";
 import { AgentUsage } from "@/usage";
-import { formatTokenCount } from "./context-window-meter.utils";
+import { formatSessionCostLabel, formatTokenCount } from "./context-window-meter.utils";
+import { MetricsList } from "./metrics-list";
+
+type SessionCostUsage = Pick<SessionUsage, "totalCostUsd" | "costSource" | "hasUnknownModelCost">;
 
 interface ContextWindowDetailsProps {
   serverId: string;
@@ -12,7 +16,10 @@ interface ContextWindowDetailsProps {
     usedTokens: number;
     maxTokens: number;
   } | null;
-  sessionCostLabel: string | null;
+  /** A formatted amount or usage data for an estimated or unknown cost label. */
+  sessionCost: string | SessionCostUsage | null;
+  /** What the provider reports about the session. A reported cost replaces `sessionCost`. */
+  sessionMetrics: AgentMetric[];
   /** The hover card and tooltip title themselves; the sheet's header carries the title instead. */
   showTitle: boolean;
   /** Whether the usage cards have a Refresh button; without one they show their freshness. */
@@ -20,18 +27,29 @@ interface ContextWindowDetailsProps {
 }
 
 /**
- * What the context window meter opens: how full the window is, then the usage of the agent's
- * account. The desktop hover card, the native wide tooltip, and the compact sheet all render it.
+ * What the context window meter opens: how full the window is, what the provider reports about the
+ * session, then the usage of the agent's account. The desktop hover card, the native wide tooltip, and the compact sheet all render it.
  */
 export function ContextWindowDetails({
   serverId,
   agentId,
   context,
-  sessionCostLabel,
+  sessionCost,
+  sessionMetrics,
   showTitle,
   refreshable,
 }: ContextWindowDetailsProps) {
   const { t } = useTranslation();
+  const providerReportsCost = sessionMetrics.some(
+    (metric) => metric.label.toLowerCase() === "cost",
+  );
+  let sessionCostLabel: string | null = null;
+  if (sessionCost && !providerReportsCost) {
+    sessionCostLabel =
+      typeof sessionCost === "string"
+        ? t("contextWindow.sessionCost", { cost: sessionCost })
+        : formatSessionCostLabel({ usage: sessionCost, t });
+  }
   return (
     <>
       <View style={styles.summary}>
@@ -53,6 +71,7 @@ export function ContextWindowDetails({
         )}
         {sessionCostLabel ? <Text style={styles.detail}>{sessionCostLabel}</Text> : null}
       </View>
+      {sessionMetrics.length > 0 ? <MetricsList metrics={sessionMetrics} /> : null}
       <AgentUsage serverId={serverId} agentId={agentId} refreshable={refreshable} />
     </>
   );

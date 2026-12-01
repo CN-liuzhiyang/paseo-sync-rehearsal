@@ -61,6 +61,11 @@ export function createScheduleCommand(): Command {
         "Run every execution in this existing workspace instead of creating one (its directory is used as cwd)",
       )
       .option("--run-now", "Fire one immediate run on creation")
+      .option(
+        "--archive-on-finish",
+        "Archive each run's agent and any workspace created for the run (default)",
+      )
+      .option("--no-archive-on-finish", "Keep each run's agent and workspace active")
       .option("--max-runs <n>", "Maximum number of runs")
       .option("--expires-in <duration>", "Time to live for the automation")
       .option(
@@ -155,6 +160,11 @@ export function createScheduleCommand(): Command {
         "--no-workspace",
         "Create a new workspace for each run again (keeps the current working directory)",
       )
+      .option(
+        "--archive-on-finish",
+        "Archive each future run's agent and any workspace created for the run",
+      )
+      .option("--no-archive-on-finish", "Keep future runs' agents and workspaces active")
       .option("--max-runs <n>", "Set or change maximum number of runs")
       .option("--no-max-runs", "Clear the max-runs limit")
       .option("--expires-in <duration>", "Set or change time to live for the automation")

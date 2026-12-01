@@ -146,6 +146,14 @@ export function createScheduleInspectRows(schedule: ScheduleRecord): ScheduleIns
       key: "Workspace",
       value: (schedule.target.type === "new-agent" && schedule.target.config.workspaceId) || "null",
     },
+    ...(schedule.target.type === "new-agent"
+      ? [
+          {
+            key: "ArchiveOnFinish",
+            value: `${schedule.target.config.archiveOnFinish ?? true}`,
+          },
+        ]
+      : []),
     { key: "Status", value: schedule.status },
     { key: "CreatedAt", value: schedule.createdAt },
     { key: "UpdatedAt", value: schedule.updatedAt },

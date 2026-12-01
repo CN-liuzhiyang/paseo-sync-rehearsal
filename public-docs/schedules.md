@@ -44,7 +44,7 @@ To get an empty workspace for a schedule, create one without starting an agent: 
 A schedule that runs in a workspace behaves differently from one that creates its own:
 
 - It uses the workspace's directory as it is, so worktree isolation doesn't apply.
-- **Archive on finish** archives only the run's agent; the workspace stays. The app turns it off by default for these schedules; schedules created from the CLI or over MCP archive each run. An archived agent isn't open as a tab, but you can find it in **History**, open it, and unarchive it.
+- **Archive on finish** archives only the run's agent. The workspace stays. For these schedules, the app defaults to off, and the CLI and MCP default to on. You can open an archived agent from **History** and unarchive it.
 - Pick a regular workspace, not a background one. History doesn't list agents in background workspaces, so archived runs would be hard to find.
 - If the workspace is archived or removed, the schedule shows **Target gone**. Before the next run comes due, choose another workspace in the schedule's form. For an archived workspace you can also restore it: open one of the schedule's earlier runs from **History** and choose **Restore** (**Unarchive** for a workspace that is the project directory itself). Either way the schedule returns to **Active**. A run that comes due while the workspace is still gone ends the schedule, and editing can't bring an ended schedule back, so create it again.
 
@@ -57,8 +57,8 @@ A schedule that runs in a workspace behaves differently from one that creates it
 
 ## Keep run workspaces
 
-Each new-agent schedule run creates a workspace. **Archive on finish** is on by default: when the run ends, Paseo archives that workspace and its agent. With worktree isolation, archiving also removes the worktree after its last active workspace is archived.
+When a schedule creates a workspace for each run, **Archive on finish** is on by default. When the run ends, Paseo archives that workspace and its agent. With worktree isolation, archiving also removes the worktree after its last active workspace is archived.
 
-To keep runs available, open the schedule in the app's Automations view, turn off **Archive on finish**, and save. Paseo keeps each run's workspace and agent active until you archive them; runs that fail before creating an agent are still cleaned up. This option also applies to local isolation; archiving a local workspace leaves the project directory in place.
+To keep runs available, turn off **Archive on finish** in the app's Automations view and save. From the CLI, pass `--no-archive-on-finish`. Over MCP, pass `archiveOnFinish: false`. Paseo keeps each run's workspace and agent active until you archive them. Runs that fail before creating an agent are still cleaned up. This option also applies to **Project directory** isolation, where archiving the workspace leaves the project directory in place.
 
-The stored option is `target.config.archiveOnFinish`, a boolean that defaults to `true` when omitted. The CLI and MCP schedule tools do not expose this option; use the app to change it. Heartbeats use an existing agent and do not have this option.
+The stored option is `target.config.archiveOnFinish`, a boolean that defaults to `true` when omitted. Heartbeats use an existing agent and do not have this option.
