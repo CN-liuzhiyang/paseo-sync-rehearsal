@@ -30,6 +30,7 @@ export interface ScheduleUpdateOptions extends ScheduleCommandOptions, Automatio
   mode?: string;
   cwd?: string;
   workspace?: string | false;
+  archiveOnFinish?: boolean;
   maxRuns?: string | false;
   expiresIn?: string | false;
   /** Commander sets this to false for --no-deliver. */
@@ -55,6 +56,7 @@ export async function runUpdateCommand(
     cwd: options.cwd,
     workspace: options.workspace === false ? undefined : options.workspace,
     clearWorkspace: options.workspace === false,
+    archiveOnFinish: options.archiveOnFinish,
     maxRuns: options.maxRuns === false ? undefined : options.maxRuns,
     expiresIn: options.expiresIn === false ? undefined : options.expiresIn,
     clearMaxRuns: options.maxRuns === false,

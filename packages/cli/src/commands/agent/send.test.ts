@@ -1,7 +1,7 @@
-import { Command } from "commander";
+import type { Command } from "commander";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectToDaemon } from "../../utils/client.js";
-import { runSendCommand, type AgentSendOptions } from "./send.js";
+import { buildNoWaitResult, runSendCommand, type AgentSendOptions } from "./send.js";
 
 const daemonTarget = { kind: "endpoint" as const, host: "example.test:12345" };
 
@@ -12,7 +12,10 @@ let turns: Array<string | null> = [];
 const append = (type: string, text: string) =>
   timeline.push({ seqStart: timeline.length + 1, item: { type, text } });
 
-const sendAgentMessage = vi.fn(async (..._args: unknown[]) => append("user_message", "sent"));
+const sendAgentMessage = vi.fn(async (..._args: unknown[]) => {
+  append("user_message", "sent");
+  return {};
+});
 const waitForFinish = vi.fn(async (..._args: unknown[]) => {
   const text = turns.shift();
   if (typeof text === "string") append("assistant_message", text);
@@ -155,5 +158,32 @@ describe("send without --output-schema", () => {
     expect(waitForFinish).toHaveBeenCalledWith("agent", 300_000);
     expect(result.data).toMatchObject({ agentId: "agent-1", status: "completed" });
     expect(result.schema.serialize).toBeUndefined();
+  });
+});
+
+const agentId = "11111111-1111-4111-8111-111111111111";
+
+describe("buildNoWaitResult", () => {
+  it("reports the behavior the host applied to an agent's message", () => {
+    expect(
+      buildNoWaitResult(agentId, {
+        deliveryStatus: "queued",
+        activeTurnBehavior: "steer",
+        guidance: "The agent is idle, so your message starts a turn now.",
+      }),
+    ).toEqual({
+      agentId,
+      status: "queued",
+      activeTurnBehavior: "steer",
+      message: "The agent is idle, so your message starts a turn now.",
+    });
+  });
+
+  it("leaves the behavior out when the host does not report one", () => {
+    expect(buildNoWaitResult(agentId, {})).toEqual({
+      agentId,
+      status: "sent",
+      message: "Message sent, not waiting for completion",
+    });
   });
 });

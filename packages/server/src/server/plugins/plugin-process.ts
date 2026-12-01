@@ -5,6 +5,7 @@ import {
   TriggerEventSchema,
   type TriggerEvent,
   type EmitResult,
+  type ScheduleChannel,
 } from "@getpaseo/protocol/schedule/types";
 import { PluginHookHandlers } from "./lifecycle/index.js";
 import { evaluateBundle } from "./bundle-evaluator.js";
@@ -26,10 +27,16 @@ import type {
   ChannelMessage,
   ChannelRegistration,
   PluginHandlerContext,
+  PluginNotificationSendInput,
+  PluginNotificationSendResult,
+  PluginNotifications,
   PluginServerContext,
   PluginServerContribution,
+  PluginWorktreeCreateInput,
+  PluginWorktreeRemoveRequest,
+  PluginWorktreeRestoreRequest,
+  WorktreeManagerRegistration,
 } from "@getpaseo/plugin/server";
-import type { ScheduleChannel } from "@getpaseo/protocol/schedule/types";
 import { randomUUID } from "node:crypto";
 import { assertPluginWireValue } from "@getpaseo/protocol/binary-frames/index";
 import {
@@ -39,10 +46,15 @@ import {
 import { fileURLToPath } from "node:url";
 import type { ZodType } from "zod";
 import {
+  ProviderCatalogRefreshModeSchema,
   ProviderEventSchema,
   type ProviderConnection,
   type ProviderRegistration,
   ProviderStatusSchema,
+  ProviderInspectionSchema,
+  ProviderUpdateCheckSchema,
+  ProviderUpdateReportSchema,
+  ProviderUpdateResultSchema,
 } from "@getpaseo/plugin/server/provider";
 import { createPaseoApi, type PaseoApi } from "@getpaseo/client";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
@@ -71,6 +83,35 @@ function isChannelMessage(
     message.type === "channel.destinations" ||
     message.type === "channel.response"
   );
+}
+
+function isHttpUrl(value: string): boolean {
+  try {
+    const { protocol } = new URL(value);
+    return protocol === "https:" || protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+function validateProviderInstallation(
+  id: string,
+  installation: ProviderRegistration["installation"],
+): void {
+  if (installation === undefined) return;
+  for (const url of [installation.installUrl, installation.updateUrl]) {
+    if (url !== undefined && (typeof url !== "string" || !isHttpUrl(url)))
+      throw new Error(`Plugin provider ${id} installation links must be http(s) URLs`);
+  }
+  if (installation.inspect !== undefined && typeof installation.inspect !== "function")
+    throw new Error(`Invalid installation inspect callback for plugin provider ${id}`);
+  if (
+    installation.checkForUpdates !== undefined &&
+    typeof installation.checkForUpdates !== "function"
+  )
+    throw new Error(`Invalid installation checkForUpdates callback for plugin provider ${id}`);
+  if (installation.update !== undefined && typeof installation.update !== "function")
+    throw new Error(`Invalid installation update callback for plugin provider ${id}`);
 }
 
 export interface PluginWorkerChannel {
@@ -125,11 +166,21 @@ export function createPluginWorker(options: {
     string,
     { resolve: (output: unknown) => void; reject: (error: Error) => void }
   >();
+  let worktreeManager: WorktreeManagerRegistration | null = null;
+  const worktreeRequests = new Map<string, AbortController>();
   const providerConnections = new Map<
     string,
     { connection: ProviderConnection; unsubscribe: () => void; closing?: Promise<void> }
   >();
   const pendingProviderConnections = new Map<string, { tombstoned: boolean }>();
+  const installationRequests = new Map<string, AbortController>();
+  const notificationRequests = new Map<
+    string,
+    {
+      resolve: (result: PluginNotificationSendResult) => void;
+      reject: (error: Error) => void;
+    }
+  >();
   let cleanup: (() => void | Promise<void>) | null = null;
   let daemonClient: DaemonClient | null = null;
   let paseo: PaseoApi | null = null;
@@ -203,6 +254,12 @@ export function createPluginWorker(options: {
       throw new Error(`Plugin provider ${id} must implement connect()`);
     }
     if (
+      provider.catalogRefresh !== undefined &&
+      !ProviderCatalogRefreshModeSchema.safeParse(provider.catalogRefresh).success
+    ) {
+      throw new Error(`Invalid catalogRefresh mode for plugin provider ${id}`);
+    }
+    if (
       provider.getCatalogCacheKey !== undefined &&
       typeof provider.getCatalogCacheKey !== "function"
     ) {
@@ -210,6 +267,12 @@ export function createPluginWorker(options: {
     }
     if (provider.status !== undefined && typeof provider.status !== "function")
       throw new Error(`Invalid status callback for plugin provider ${id}`);
+    if (
+      provider.docsUrl !== undefined &&
+      (typeof provider.docsUrl !== "string" || !isHttpUrl(provider.docsUrl))
+    )
+      throw new Error(`Plugin provider ${id} docsUrl must be an http(s) URL`);
+    validateProviderInstallation(id, provider.installation);
     if (
       provider.command !== undefined &&
       (provider.command.length === 0 ||
@@ -228,7 +291,10 @@ export function createPluginWorker(options: {
       typeof source.fetch !== "function" ||
       typeof source.discover !== "function" ||
       !source.input ||
-      typeof source.input.parseAsync !== "function"
+      typeof source.input.parseAsync !== "function" ||
+      (source.providers !== undefined &&
+        (!Array.isArray(source.providers) ||
+          source.providers.some((provider) => typeof provider !== "string" || !provider.trim())))
     ) {
       throw new Error(`Invalid usage source: ${source.id}`);
     }
@@ -337,17 +403,146 @@ export function createPluginWorker(options: {
     return ChannelDestinationsSchema.parse(jsonTransportValue(destinations));
   }
 
+  function worktreeManagerCapabilities() {
+    if (!worktreeManager) return null;
+    return {
+      hasRemove: worktreeManager.remove !== undefined,
+      hasRestore: worktreeManager.restore !== undefined,
+    };
+  }
+
+  function registerWorktreeManager(manager: WorktreeManagerRegistration): () => void {
+    if (!manager || typeof manager.create !== "function") {
+      throw new Error("Plugin worktree manager must implement create()");
+    }
+    if (manager.remove !== undefined && typeof manager.remove !== "function") {
+      throw new Error("Invalid remove callback for plugin worktree manager");
+    }
+    if (manager.restore !== undefined && typeof manager.restore !== "function") {
+      throw new Error("Invalid restore callback for plugin worktree manager");
+    }
+    if (worktreeManager !== null) {
+      throw new Error("Plugin already registered a worktree manager");
+    }
+    worktreeManager = manager;
+    send({ type: "worktree_manager.changed", worktreeManager: worktreeManagerCapabilities() });
+    return () => {
+      if (worktreeManager !== manager) return;
+      worktreeManager = null;
+      send({ type: "worktree_manager.changed", worktreeManager: null });
+    };
+  }
+
+  const notifications: PluginNotifications = {
+    send(input: PluginNotificationSendInput): Promise<PluginNotificationSendResult> {
+      if (stopping) {
+        return Promise.reject(new Error("Plugin is stopping"));
+      }
+      let payload: unknown;
+      try {
+        payload = jsonTransportValue(input);
+      } catch (error) {
+        return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+      }
+      const requestId = randomUUID();
+      return new Promise<PluginNotificationSendResult>((resolve, reject) => {
+        notificationRequests.set(requestId, { resolve, reject });
+        send({
+          type: "notification.send",
+          requestId,
+          input: payload,
+        });
+      });
+    },
+  };
+
   function providerMetadata(provider: ProviderRegistration) {
     return {
       id: provider.id,
       label: provider.label,
       description: provider.description,
       iconPath: provider.icon,
+      docsUrl: provider.docsUrl,
       requiresConfiguration: provider.requiresConfiguration,
+      catalogRefresh: provider.catalogRefresh,
       hasCatalogCacheKey: provider.getCatalogCacheKey !== undefined,
       hasStatus: provider.status !== undefined,
+      installation: provider.installation
+        ? {
+            installUrl: provider.installation.installUrl,
+            updateUrl: provider.installation.updateUrl,
+            hasInspect: provider.installation.inspect !== undefined,
+            hasCheckForUpdates: provider.installation.checkForUpdates !== undefined,
+            hasUpdate: provider.installation.update !== undefined,
+          }
+        : undefined,
       command: provider.command,
+      launchWrap: provider.launchWrap,
     };
+  }
+
+  /** Handles installation requests; returns false for any other message. */
+  function handleInstallationMessage(message: PluginProcessRequest): boolean {
+    if (message.type === "provider.installation.cancel") {
+      installationRequests
+        .get(message.requestId)
+        ?.abort(new Error("Installation request canceled"));
+      return true;
+    }
+    if (
+      message.type !== "provider.installation.inspect" &&
+      message.type !== "provider.installation.check_updates" &&
+      message.type !== "provider.installation.update"
+    )
+      return false;
+    const controller = new AbortController();
+    installationRequests.set(message.requestId, controller);
+    const context = { launch: message.request.launch, signal: controller.signal };
+    const installedVersion =
+      message.type === "provider.installation.check_updates"
+        ? message.request.installedVersion
+        : undefined;
+    void (async () => {
+      const installation = providers.get(message.providerId)?.installation;
+      if (message.type === "provider.installation.update") {
+        if (!installation?.update)
+          throw new Error(`Provider has no update capability: ${message.providerId}`);
+        let settled = false;
+        const report = (event: unknown) => {
+          const parsed = ProviderUpdateReportSchema.safeParse(event);
+          if (settled || !parsed.success) return;
+          send({
+            type: "provider.installation.report",
+            requestId: message.requestId,
+            report: parsed.data,
+          });
+        };
+        try {
+          return ProviderUpdateResultSchema.parse(
+            await installation.update({ ...context, report }),
+          );
+        } finally {
+          settled = true;
+        }
+      }
+      if (message.type === "provider.installation.inspect") {
+        if (!installation?.inspect)
+          throw new Error(`Provider has no inspect capability: ${message.providerId}`);
+        return ProviderInspectionSchema.parse(await installation.inspect(context));
+      }
+      if (!installation?.checkForUpdates)
+        throw new Error(`Provider has no checkForUpdates capability: ${message.providerId}`);
+      return ProviderUpdateCheckSchema.parse(
+        await installation.checkForUpdates({ ...context, installedVersion }),
+      );
+    })()
+      .then(
+        (output) => send({ type: "result", requestId: message.requestId, output }),
+        (error) =>
+          send({ type: "error", requestId: message.requestId, error: describeError(error) }),
+      )
+      .finally(() => installationRequests.delete(message.requestId));
+    return true;
   }
 
   async function connectProvider(
@@ -457,6 +652,9 @@ export function createPluginWorker(options: {
       // The runtime re-attaches a session when the daemon drops this socket.
       reconnect: { enabled: true },
       transportFactory,
+      // The channel is a pipe to the daemon (or an in-process queue for built-in plugins); its
+      // loss is reported directly, so a 10 s ping would only wake both sides.
+      livenessHeartbeat: false,
     });
     const api = createPaseoApi(daemonClient);
     paseo = api;
@@ -470,6 +668,7 @@ export function createPluginWorker(options: {
       handle,
       registerProvider,
       registerUsageSource,
+      registerWorktreeManager,
       registerSettings,
       registerChannel,
       registerAction: (action) => {
@@ -483,6 +682,7 @@ export function createPluginWorker(options: {
       emit,
       deliver,
       listChannels,
+      notifications,
       addHook: hooks.addHook,
       on: hooks.on,
       before: hooks.before,
@@ -498,6 +698,8 @@ export function createPluginWorker(options: {
         .map(async (source) => ({
           id: source.id,
           label: source.label,
+          provider: source.provider,
+          providers: source.providers ? [...source.providers] : undefined,
           icon: source.icon
             ? await readPluginProviderIcon(message.pluginDirectory, source.icon)
             : undefined,
@@ -508,6 +710,7 @@ export function createPluginWorker(options: {
       methods: [...handlers.keys()].sort(),
       subscriptions: subscriptions.catalog(),
       hooks: hooks.catalog(),
+      worktreeManager: worktreeManagerCapabilities(),
       providers: [...providers.values()]
         .sort((left, right) => left.id.localeCompare(right.id))
         .map(providerMetadata),
@@ -532,6 +735,13 @@ export function createPluginWorker(options: {
     agentTools.close();
     subscriptions.releaseAll();
     for (const pending of pendingProviderConnections.values()) pending.tombstoned = true;
+    for (const request of installationRequests.values())
+      request.abort(new Error("Plugin is stopping"));
+    for (const request of worktreeRequests.values()) request.abort(new Error("Plugin is stopping"));
+    for (const pending of notificationRequests.values())
+      pending.reject(new Error("Plugin is stopping"));
+    notificationRequests.clear();
+    worktreeManager = null;
     const currentCleanup = cleanup;
     cleanup = null;
     try {
@@ -588,11 +798,17 @@ export function createPluginWorker(options: {
     if (handleAutomationMessage(message)) return;
     if (
       message.type === "provider.status" ||
+      message.type === "provider.installation.inspect" ||
+      message.type === "provider.installation.check_updates" ||
+      message.type === "provider.installation.update" ||
       message.type === "provider.catalog_key" ||
       message.type === "usage.fetch" ||
       message.type === "usage.discover" ||
       message.type === "channel.deliver" ||
       message.type === "channel.destinations" ||
+      message.type === "worktree.create" ||
+      message.type === "worktree.remove" ||
+      message.type === "worktree.restore" ||
       message.type === "subscribe"
     ) {
       send({ type: "error", requestId: message.requestId, error: "Plugin is stopping" });
@@ -705,6 +921,100 @@ export function createPluginWorker(options: {
     else send({ type: "error", requestId: message.requestId, error: "Plugin API unavailable" });
   }
 
+  /** Handles a provider's status, catalogue key and installation requests; false for others. */
+  function handleProviderQueryMessage(message: PluginProcessRequest): message is Extract<
+    PluginProcessRequest,
+    {
+      type:
+        | "provider.status"
+        | "provider.catalog_key"
+        | "provider.installation.inspect"
+        | "provider.installation.check_updates"
+        | "provider.installation.update"
+        | "provider.installation.cancel";
+    }
+  > {
+    if (message.type === "provider.status") {
+      void (async () => {
+        const provider = providers.get(message.providerId);
+        if (!provider || !provider.status)
+          throw new Error(`Provider has no status capability: ${message.providerId}`);
+        const output = ProviderStatusSchema.parse(await provider.status(message.request));
+        send({ type: "result", requestId: message.requestId, output });
+      })().catch((error) =>
+        send({ type: "error", requestId: message.requestId, error: describeError(error) }),
+      );
+      return true;
+    }
+    if (message.type === "provider.catalog_key") {
+      void (async () => {
+        const provider = providers.get(message.providerId);
+        if (!provider) throw new Error(`Unknown provider: ${message.providerId}`);
+        const output = await provider.getCatalogCacheKey?.(message.options);
+        if (output !== undefined && typeof output !== "string")
+          throw new Error("Invalid catalogue key");
+        send({ type: "result", requestId: message.requestId, output });
+      })().catch((error) =>
+        send({ type: "error", requestId: message.requestId, error: describeError(error) }),
+      );
+      return true;
+    }
+    return handleInstallationMessage(message);
+  }
+
+  function handleNotificationMessage(
+    message: PluginProcessRequest,
+  ): message is Extract<
+    PluginProcessRequest,
+    { type: "notification.result" | "notification.error" }
+  > {
+    if (message.type !== "notification.result" && message.type !== "notification.error") {
+      return false;
+    }
+    const pending = notificationRequests.get(message.requestId);
+    if (!pending) return true;
+    notificationRequests.delete(message.requestId);
+    if (message.type === "notification.result") pending.resolve(message.result);
+    else pending.reject(new Error(message.error));
+    return true;
+  }
+
+  function handleProviderConnectOrSend(
+    message: PluginProcessRequest,
+  ): message is Extract<
+    PluginProcessRequest,
+    { type: "provider.connect" | "provider.send" | "provider.close" }
+  > {
+    if (message.type === "provider.connect") {
+      void connectProvider(message).catch((error) => {
+        if (stopping) return;
+        send({
+          type: "provider.connect_failed",
+          connectionId: message.connectionId,
+          error: describeError(error),
+        });
+      });
+      return true;
+    }
+    if (message.type === "provider.send") {
+      void sendProviderInput(message).catch((error) => {
+        if (stopping) return;
+        send({
+          type: "provider.rejected",
+          connectionId: message.connectionId,
+          acceptanceId: message.acceptanceId,
+          error: describeError(error),
+        });
+      });
+      return true;
+    }
+    if (message.type === "provider.close") {
+      void closeProviderConnection(message.connectionId);
+      return true;
+    }
+    return false;
+  }
+
   function handleMessage(rawMessage: unknown): void {
     const parsed = PluginProcessRequestSchema.safeParse(rawMessage);
     if (!parsed.success) {
@@ -742,70 +1052,25 @@ export function createPluginWorker(options: {
       void shutdown();
       return;
     }
+    if (handleNotificationMessage(message)) return;
     if (stopping) {
       rejectWhileStopping(message);
       return;
     }
     if (handleToolOrChannelMessage(message)) return;
-    if (message.type === "provider.status") {
-      void (async () => {
-        const provider = providers.get(message.providerId);
-        if (!provider || !provider.status)
-          throw new Error(`Provider has no status capability: ${message.providerId}`);
-        const output = ProviderStatusSchema.parse(await provider.status(message.request));
-        send({ type: "result", requestId: message.requestId, output });
-      })().catch((error) =>
-        send({ type: "error", requestId: message.requestId, error: describeError(error) }),
-      );
-      return;
-    }
-    if (message.type === "provider.catalog_key") {
-      void (async () => {
-        const provider = providers.get(message.providerId);
-        if (!provider) throw new Error(`Unknown provider: ${message.providerId}`);
-        const output = await provider.getCatalogCacheKey?.(message.options);
-        if (output !== undefined && typeof output !== "string")
-          throw new Error("Invalid catalogue key");
-        send({ type: "result", requestId: message.requestId, output });
-      })().catch((error) =>
-        send({ type: "error", requestId: message.requestId, error: describeError(error) }),
-      );
-      return;
-    }
+    if (handleProviderQueryMessage(message)) return;
     if (message.type === "usage.fetch" || message.type === "usage.discover") {
       handleUsageRequest(message);
       return;
     }
-    if (message.type === "provider.connect") {
-      void connectProvider(message).catch((error) => {
-        if (stopping) return;
-        send({
-          type: "provider.connect_failed",
-          connectionId: message.connectionId,
-          error: describeError(error),
-        });
-      });
-      return;
-    }
-    if (message.type === "provider.send") {
-      void sendProviderInput(message).catch((error) => {
-        if (stopping) return;
-        send({
-          type: "provider.rejected",
-          connectionId: message.connectionId,
-          acceptanceId: message.acceptanceId,
-          error: describeError(error),
-        });
-      });
-      return;
-    }
-    if (message.type === "provider.close") {
-      void closeProviderConnection(message.connectionId);
-      return;
-    }
+    if (handleProviderConnectOrSend(message)) return;
     if (message.type === "paseo_frame" || message.type === "paseo_close") return;
     if (isHookMessage(message)) {
       handleHookMessage(message);
+      return;
+    }
+    if (isWorktreeMessage(message)) {
+      handleWorktreeMessage(message);
       return;
     }
     if (message.type === "invoke") invoke(message);
@@ -873,11 +1138,94 @@ export function createPluginWorker(options: {
   ): message is Extract<PluginProcessRequest, { type: "hook" | "hook.cancel" }> {
     return message.type === "hook" || message.type === "hook.cancel";
   }
+
+  function isWorktreeMessage(
+    message: PluginProcessRequest,
+  ): message is Extract<
+    PluginProcessRequest,
+    { type: "worktree.create" | "worktree.remove" | "worktree.restore" | "worktree.cancel" }
+  > {
+    return (
+      message.type === "worktree.create" ||
+      message.type === "worktree.remove" ||
+      message.type === "worktree.restore" ||
+      message.type === "worktree.cancel"
+    );
+  }
+
+  function handleWorktreeMessage(
+    message: Extract<
+      PluginProcessRequest,
+      { type: "worktree.create" | "worktree.remove" | "worktree.restore" | "worktree.cancel" }
+    >,
+  ): void {
+    if (message.type === "worktree.cancel") {
+      worktreeRequests.get(message.requestId)?.abort(new Error("Worktree request canceled"));
+      return;
+    }
+    if (!paseo) {
+      send({
+        type: "error",
+        requestId: message.requestId,
+        error: "Plugin Paseo API is unavailable",
+      });
+      return;
+    }
+    const manager = worktreeManager;
+    if (!manager) {
+      send({
+        type: "error",
+        requestId: message.requestId,
+        error: "Plugin has no registered worktree manager",
+      });
+      return;
+    }
+    const controller = new AbortController();
+    worktreeRequests.set(message.requestId, controller);
+    const context = { paseo, signal: controller.signal };
+    void (async () => {
+      if (message.type === "worktree.create") {
+        return (
+          (await manager.create(
+            structuredClone(message.request) as PluginWorktreeCreateInput,
+            context,
+          )) ?? null
+        );
+      }
+      if (message.type === "worktree.remove") {
+        if (!manager.remove) {
+          throw new Error("Plugin worktree manager does not implement remove");
+        }
+        return (
+          (await manager.remove(
+            structuredClone(message.request) as PluginWorktreeRemoveRequest,
+            context,
+          )) ?? null
+        );
+      }
+      if (!manager.restore) {
+        throw new Error("Plugin worktree manager does not implement restore");
+      }
+      return (
+        (await manager.restore(
+          structuredClone(message.request) as PluginWorktreeRestoreRequest,
+          context,
+        )) ?? null
+      );
+    })()
+      .then(
+        (output) => send({ type: "result", requestId: message.requestId, output }),
+        (error) =>
+          send({ type: "error", requestId: message.requestId, error: describeError(error) }),
+      )
+      .finally(() => worktreeRequests.delete(message.requestId));
+  }
   return { shutdown };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   let worker: ReturnType<typeof createPluginWorker> | null = null;
+  let closedByShutdown = false;
   const handlers = new Set<(message: PluginProcessRequest) => void>();
   const channel: PluginWorkerChannel = {
     send(message, callback) {
@@ -891,9 +1239,17 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       };
     },
     disconnect() {
+      closedByShutdown = true;
       process.disconnect();
     },
   };
+  // The daemon worker owns this process through the IPC channel. When the channel closes without
+  // this process closing it (the worker crashed or was killed), nothing can reach the plugin any
+  // more, so exit instead of running on as an orphan. A normal shutdown closes the channel itself
+  // and lets work still in flight finish.
+  process.once("disconnect", () => {
+    if (!closedByShutdown) process.exit(0);
+  });
   process.on("message", (raw) => {
     const parsed = PluginProcessRequestSchema.safeParse(raw);
     if (!worker && parsed.success && parsed.data.type === "initialize") {

@@ -1,7 +1,8 @@
 import { type Command, Option } from "commander";
-import type { ActiveTurnBehavior } from "@getpaseo/protocol/messages";
+import type { AgentActiveTurnBehavior } from "@getpaseo/protocol/messages";
 import { collectMultiple } from "../../utils/command-options.js";
 import { connectToDaemon } from "../../utils/client.js";
+import type { AgentMessageReceipt } from "@getpaseo/client/internal/daemon-client";
 import type {
   CommandOptions,
   SingleResult,
@@ -26,6 +27,8 @@ const DEFAULT_WAIT_TIMEOUT_MS = 600000;
 export interface AgentSendResult {
   agentId: string;
   status: "queued" | "sent" | "completed" | "timeout" | "permission" | "error";
+  /** What the host applied to an agent's message with a running turn. */
+  activeTurnBehavior?: AgentActiveTurnBehavior;
   message: string;
 }
 
@@ -40,7 +43,7 @@ export const agentSendSchema: OutputSchema<AgentSendResult> = {
 };
 
 export interface AgentSendOptions extends CommandOptions {
-  behavior?: ActiveTurnBehavior;
+  behavior?: AgentActiveTurnBehavior;
   wait?: boolean;
   image?: string[];
   prompt?: string;
@@ -61,8 +64,8 @@ export function addSendOptions(cmd: Command): Command {
     .addOption(
       new Option(
         "--behavior <behavior>",
-        "Active-turn behavior (agent default: steer; otherwise: interrupt)",
-      ).choices(["interrupt", "steer"]),
+        "Leave out unless the message cannot wait. From an agent (PASEO_AGENT_ID set): queue (default) waits for the running turn to end, steer joins it, interrupt replaces it. From a person: interrupt (default) or steer",
+      ).choices(["queue", "steer", "interrupt"]),
     )
     .option("--no-wait", "Return immediately without waiting for completion")
     .option(
@@ -208,7 +211,7 @@ async function sendForStructuredOutput(
     waitTimeoutMs: number;
     images: Array<{ data: string; mimeType: string }> | undefined;
     sourceAgentId: string | undefined;
-    activeTurnBehavior: ActiveTurnBehavior;
+    activeTurnBehavior: AgentActiveTurnBehavior | undefined;
   },
 ): Promise<SingleResult<AgentSendResult>> {
   // Timeline reads need the full id, and the agent's older answers must not pass for
@@ -249,6 +252,22 @@ async function sendForStructuredOutput(
   };
 }
 
+export function buildNoWaitResult(agentId: string, receipt: AgentMessageReceipt): AgentSendResult {
+  return {
+    agentId,
+    status: receipt.deliveryStatus ?? "sent",
+    ...(receipt.activeTurnBehavior ? { activeTurnBehavior: receipt.activeTurnBehavior } : {}),
+    message: sendReceiptMessage(receipt),
+  };
+}
+
+function sendReceiptMessage(receipt: AgentMessageReceipt): string {
+  if (receipt.deliveryStatus !== "queued") return "Message sent, not waiting for completion";
+  // COMPAT(agentActiveTurnBehaviors): added in v0.17.2, remove after 2027-05-22 once daemon
+  // floor >= v0.17.2. Older hosts return no guidance.
+  return receipt.guidance ?? "Message queued for delivery after the current turn ends";
+}
+
 export async function runSendCommand(
   agentIdArg: string,
   prompt: string | undefined,
@@ -284,7 +303,6 @@ export async function runSendCommand(
       options.image && options.image.length > 0 ? await readImageFiles(options.image) : undefined;
 
     const sourceAgentId = process.env.PASEO_AGENT_ID?.trim() || undefined;
-    const activeTurnBehavior = options.behavior ?? (sourceAgentId ? "steer" : "interrupt");
 
     if (outputSchema) {
       return await sendForStructuredOutput(client, {
@@ -295,7 +313,7 @@ export async function runSendCommand(
         waitTimeoutMs,
         images,
         sourceAgentId,
-        activeTurnBehavior,
+        activeTurnBehavior: options.behavior,
       });
     }
 
@@ -303,7 +321,7 @@ export async function runSendCommand(
     const receipt = await client.sendAgentMessage(agentIdArg, promptInput, {
       images,
       sourceAgentId,
-      activeTurnBehavior,
+      activeTurnBehavior: options.behavior,
     });
 
     // If --no-wait, return immediately
@@ -312,14 +330,7 @@ export async function runSendCommand(
 
       return {
         type: "single",
-        data: {
-          agentId: agentIdArg,
-          status: receipt.deliveryStatus ?? "sent",
-          message:
-            receipt.deliveryStatus === "queued"
-              ? "Message queued for delivery after two quiet seconds"
-              : "Message sent, not waiting for completion",
-        },
+        data: buildNoWaitResult(agentIdArg, receipt),
         schema: agentSendSchema,
       };
     }

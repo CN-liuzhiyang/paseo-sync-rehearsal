@@ -11,6 +11,7 @@ const recordsSchema = z.array(
     childAgentId: z.string().min(1),
     serverId: z.string().min(1).optional(),
     requireParentOwnership: z.boolean().optional(),
+    // Older fork versions accepted a nonempty string. Recovery ignores an unreadable mark.
     followingSince: z.string().min(1).optional(),
     followedTurns: z.number().int().nonnegative().optional(),
   }),

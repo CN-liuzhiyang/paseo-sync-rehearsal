@@ -9,7 +9,6 @@ import { ClaudeAgentClient } from "./agent.js";
 import { buildClaudeControls } from "./feature-definitions.js";
 import {
   CLAUDE_DISABLED_THINKING_OPTION_ID,
-  CLAUDE_ULTRACODE_THINKING_OPTION_ID,
   claudeManifestModelSupportsFastMode,
   normalizeClaudeManifestModelId,
   parseClaudeCodeVersion,
@@ -191,7 +190,6 @@ describe("getClaudeModels", () => {
       "high",
       "xhigh",
       "max",
-      CLAUDE_ULTRACODE_THINKING_OPTION_ID,
     ]);
     expect(models.get("claude-sonnet-5")?.thinkingOptions?.map((option) => option.id)).toEqual([
       CLAUDE_DISABLED_THINKING_OPTION_ID,
@@ -200,14 +198,7 @@ describe("getClaudeModels", () => {
       "high",
       "xhigh",
       "max",
-      CLAUDE_ULTRACODE_THINKING_OPTION_ID,
     ]);
-    expect(
-      models
-        .get("claude-sonnet-5")
-        ?.thinkingOptions?.find((option) => option.id === CLAUDE_ULTRACODE_THINKING_OPTION_ID)
-        ?.label,
-    ).toBe("Ultra Code");
     expect(models.get("claude-sonnet-5")?.defaultThinkingOptionId).toBe("high");
     expect(models.get("claude-sonnet-5[1m]")?.thinkingOptions).toEqual(
       models.get("claude-sonnet-5")?.thinkingOptions,
@@ -220,7 +211,6 @@ describe("getClaudeModels", () => {
       "high",
       "xhigh",
       "max",
-      CLAUDE_ULTRACODE_THINKING_OPTION_ID,
     ]);
     expect(models.get("claude-sonnet-4-6")?.thinkingOptions?.map((option) => option.id)).toEqual([
       CLAUDE_DISABLED_THINKING_OPTION_ID,
@@ -374,13 +364,15 @@ describe("ClaudeAgentClient.fetchCatalog", () => {
       },
     });
     const options = { scope: "workspace" as const, cwd: configDir, force: true };
-    expect(
-      (await client.fetchCatalog(options)).models.some((model) => model.id === "claude-mythos-5-1"),
-    ).toBe(false);
+    const failed = await client.fetchCatalog(options);
+    expect(failed.models.some((model) => model.id === "claude-mythos-5-1")).toBe(false);
+    expect(failed.incomplete).toBe(true);
     fail = false;
-    expect(
-      (await client.fetchCatalog(options)).models.find((model) => model.id === "claude-mythos-5-1"),
-    ).toEqual(findClaudeModel("claude-mythos-5-1"));
+    const discovered = await client.fetchCatalog(options);
+    expect(discovered.models.find((model) => model.id === "claude-mythos-5-1")).toEqual(
+      findClaudeModel("claude-mythos-5-1"),
+    );
+    expect(discovered.incomplete).toBeUndefined();
   });
 
   it("keeps the curated catalog when discovery does not advertise Mythos", async () => {
@@ -421,9 +413,12 @@ describe("ClaudeAgentClient.fetchCatalog", () => {
       { id: "low", label: "Low" },
       { id: "medium", label: "Medium" },
       { id: "high", label: "High", isDefault: true },
-      { id: "xhigh", label: "Extra High" },
+      {
+        id: "xhigh",
+        label: "Extra High",
+        metadata: { replacesThinkingOptionId: "ultracode" },
+      },
       { id: "max", label: "Max" },
-      { id: CLAUDE_ULTRACODE_THINKING_OPTION_ID, label: "Ultra Code" },
     ];
     const configDir = await createClaudeConfigDir({
       model: "us.anthropic.claude-opus-4-7[1m]",
@@ -926,7 +921,6 @@ describe("Claude Fable 5.2 catalog", () => {
       "high",
       "xhigh",
       "max",
-      CLAUDE_ULTRACODE_THINKING_OPTION_ID,
     ]);
     expect(claudeManifestModelSupportsFastMode("claude-fable-5-2")).toBe(true);
   });
@@ -968,7 +962,6 @@ describe("Claude Opus 5.5 catalog", () => {
       "high",
       "xhigh",
       "max",
-      CLAUDE_ULTRACODE_THINKING_OPTION_ID,
     ]);
     expect(opus55?.defaultThinkingOptionId).toBe("medium");
     expect(
@@ -1003,7 +996,6 @@ describe("Claude Sonnet 5.5 catalog", () => {
       "high",
       "xhigh",
       "max",
-      CLAUDE_ULTRACODE_THINKING_OPTION_ID,
     ]);
     expect(sonnet55?.defaultThinkingOptionId).toBe("medium");
     expect(
@@ -1040,7 +1032,6 @@ describe("Claude Haiku 5.5 catalog", () => {
       "high",
       "xhigh",
       "max",
-      CLAUDE_ULTRACODE_THINKING_OPTION_ID,
     ]);
     expect(haiku55?.defaultThinkingOptionId).toBe("medium");
     expect(
@@ -1097,7 +1088,6 @@ describe("Claude Mythos 5.1 catalog", () => {
       "high",
       "xhigh",
       "max",
-      CLAUDE_ULTRACODE_THINKING_OPTION_ID,
     ]);
     expect(
       models[0].thinkingOptions?.filter((option) => option.isDefault).map((option) => option.id),
@@ -1169,7 +1159,6 @@ describe("Claude Mythos 5.2 catalog", () => {
       "high",
       "xhigh",
       "max",
-      CLAUDE_ULTRACODE_THINKING_OPTION_ID,
     ]);
     expect(claudeManifestModelSupportsFastMode("claude-mythos-5-2")).toBe(true);
   });
