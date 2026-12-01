@@ -622,7 +622,9 @@ describe("a child that ends its turn while it is still working", () => {
   test("sends finished when its work drains while it is idle, without another turn", async () => {
     const state = await scenario();
     await following(state);
-    state.observation.waits[1]!.result.resolve(outcome("idle", "child", "The build is still running"));
+    state.observation.waits[1]!.result.resolve(
+      outcome("idle", "child", "The build is still running"),
+    );
     await until(() => state.observation.waits.length === 3);
     expect(state.delivery.prompts).toHaveLength(1);
     state.observation.work.set("child", []);

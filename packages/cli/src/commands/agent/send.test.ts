@@ -100,8 +100,8 @@ describe("send --output-schema", () => {
 
     expect(result.schema.serialize?.(result.data)).toEqual({ summary: "ok" });
     expect(sendAgentMessage).toHaveBeenCalledTimes(1);
-    const [agentId, text] = sendAgentMessage.mock.calls[0] as [string, string];
-    expect(agentId).toBe("agent-1");
+    const [sentAgentId, text] = sendAgentMessage.mock.calls[0] as [string, string];
+    expect(sentAgentId).toBe("agent-1");
     expect(text).toContain("describe it");
     expect(text).toContain('"summary"');
   });

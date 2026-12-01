@@ -356,7 +356,7 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
       await serialize(async () => {
         signal.throwIfAborted();
         await deps.store.put(intent);
-        const index = watch.records.findIndex((record) => record.id === intent.id);
+        const index = watch.records.findIndex((entry) => entry.id === intent.id);
         watch.records[index] = intent;
       });
     }
@@ -492,12 +492,15 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         limit,
       };
     }
-    async function decide(outcome: FollowOutcome): Promise<Notification | undefined | "suppressed"> {
+    async function decide(
+      outcome: FollowOutcome,
+    ): Promise<Notification | undefined | "suppressed"> {
       // An undispatched follow-up must not hold the permission that lets the current turn finish.
       if (outcome === FOLLOW_LIMIT || outcome.status !== "permission" || watch.pending)
         await decisions(group);
       signal.throwIfAborted();
-      if (await suppressed(record, outcome === FOLLOW_LIMIT ? latest : outcome)) return "suppressed";
+      if (await suppressed(record, outcome === FOLLOW_LIMIT ? latest : outcome))
+        return "suppressed";
 
       if (outcome === FOLLOW_LIMIT) {
         work = pendingWork(record);
@@ -509,20 +512,37 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         latest = outcome;
         return following.decide(outcome);
       }
-      if (outcome.workChanged && !followingSince) return undefined;
+      return decideFinished(outcome);
+    }
 
-      const activity = await readActivity();
+    function workForActivity(activity: ChildActivity | undefined): PendingWork[] {
       const pending = new Set(pendingWork(record));
       if (activity?.running) pending.add("turn");
       if (activity?.providerBackgroundWork || activity?.uncertain) pending.add("background work");
       if (activity?.queuedMessages) pending.add("queued messages");
-      work = [...pending];
+      return [...pending];
+    }
 
-      if (probe && outcome.workChanged && !work.length && inflight) {
-        // A real result can arrive while the provider probe is outstanding.
-        const hasNews = inflight.then(() => true, () => true);
-        if (await Promise.race([hasNews, turn().then(() => false)])) return undefined;
-      }
+    function checkForNewResult(outcome: FinishObservationResult): Promise<boolean> | undefined {
+      if (!probe || !outcome.workChanged || work.length || !inflight) return undefined;
+      // A real result can arrive while the provider probe is outstanding.
+      const hasNews = inflight.then(
+        () => true,
+        () => true,
+      );
+      return Promise.race([hasNews, turn().then(() => false)]);
+    }
+
+    async function decideFinished(
+      outcome: FinishObservationResult,
+    ): Promise<Notification | undefined> {
+      if (outcome.workChanged && !followingSince) return undefined;
+
+      const activity = await readActivity();
+      work = workForActivity(activity);
+      const newResult = checkForNewResult(outcome);
+      if (newResult && (await newResult)) return undefined;
+
       latest = outcome;
       lastReply = outcome.lastMessage ?? lastReply;
       if (probe && timeLimitReached() && work.length) return stoppedFollowing(timeLimit, outcome);
@@ -534,10 +554,20 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
           await putFollowRecord({ ...intent, followingSince, followedTurns: turns });
         followedTurns = turns;
       }
-      const result = outcome.workChanged && !work.length
-        ? { ...outcome, lastMessage: outcome.lastMessage ?? lastReply }
-        : outcome;
+      const result =
+        outcome.workChanged && !work.length
+          ? { ...outcome, lastMessage: outcome.lastMessage ?? lastReply }
+          : outcome;
       const notice = await following.decide(result);
+      return describeFinishNotice(notice, outcome, result, activity);
+    }
+
+    function describeFinishNotice(
+      notice: Notice | undefined,
+      outcome: FinishObservationResult,
+      result: FinishObservationResult,
+      activity: ChildActivity | undefined,
+    ): Notification | undefined {
       if (notice?.reason === "ended its turn but is still working") {
         followingSince = firstMark;
         followedTurns = 0;
@@ -554,14 +584,12 @@ export function createFinishSubscriptions(deps: Dependencies): FinishSubscriptio
         return { ...notice, activityDetails };
       }
       if (notice?.reason === "finished") {
+        const sameReply = result.lastMessage && result.lastMessage === toldReply;
+        const settledReply = sameReply ? "same reply" : "later reply";
         return {
           ...notice,
           subscriptionEnds: Boolean(probe || followingSince),
-          settledQuietly: outcome.workChanged
-            ? result.lastMessage && result.lastMessage === toldReply
-              ? "same reply"
-              : "later reply"
-            : undefined,
+          settledQuietly: outcome.workChanged ? settledReply : undefined,
         };
       }
       return notice;

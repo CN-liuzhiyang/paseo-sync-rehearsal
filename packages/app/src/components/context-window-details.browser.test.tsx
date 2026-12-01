@@ -35,7 +35,7 @@ function renderDetails(sessionMetrics: AgentMetric[]): void {
           serverId="server"
           agentId="agent"
           context={CONTEXT}
-          sessionCost="$1.20"
+          sessionCostLabel="Session cost $1.20"
           sessionMetrics={sessionMetrics}
           showTitle
           refreshable={false}

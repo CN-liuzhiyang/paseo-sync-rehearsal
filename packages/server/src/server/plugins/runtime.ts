@@ -1630,6 +1630,13 @@ export class PluginRuntime {
       return;
     }
     if (message.type !== "result" && message.type !== "error") return;
+    this.finishChildRequest(loaded, message);
+  }
+
+  private finishChildRequest(
+    loaded: LoadedPlugin,
+    message: Extract<PluginProcessMessage, { type: "result" | "error" }>,
+  ): void {
     const pending = loaded.pending.get(message.requestId);
     if (!pending) return;
     loaded.pending.delete(message.requestId);
