@@ -39,8 +39,9 @@ const WORK = process.env.FORK_GUARD_WORK ?? "HEAD";
 // backport and a comment-only patch. The remaining 216 files / 18086 lines include interface
 // adaptations and agent-loading assertions for restored usage; reduce as upstream absorbs them.
 // The v0.18.1 sync includes Metro and rewind fixture fixes and an upstream
-// workspace restore fix with its tests. Reduce when upstream absorbs these paths.
-const MAX_FILES = Number(process.env.FORK_GUARD_MAX_FILES ?? 226);
+// workspace restore fix with its tests, plus CLI and website test fixes.
+// Reduce when upstream absorbs these paths.
+const MAX_FILES = Number(process.env.FORK_GUARD_MAX_FILES ?? 230);
 const MAX_LINES = Number(process.env.FORK_GUARD_MAX_LINES ?? 18100);
 
 // Paths that exist only because this is a fork. They never go upstream and

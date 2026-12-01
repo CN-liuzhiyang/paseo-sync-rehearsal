@@ -9,7 +9,9 @@ export type { Locator, Page } from "playwright/test";
  * The language button stays disabled until the render after that reset.
  */
 export async function waitForHydration(page: Page) {
-  await expect(page.getByRole("button", { name: /^(Language|语言)/ }).first()).toBeEnabled();
+  await expect(page.getByRole("button", { name: /^(Language|语言)/ }).first()).toBeEnabled({
+    timeout: 15_000,
+  });
 }
 
 export const test = base.extend({

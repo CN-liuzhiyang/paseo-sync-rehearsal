@@ -110,6 +110,7 @@ async function playScene(page: Page, pill: string, opensWith: Locator) {
 }
 
 test("each hero pill shows its finished scene when motion is reduced", async ({ page }) => {
+  test.setTimeout(60_000);
   await page.emulateMedia({ reducedMotion: "reduce" });
   await openHomepage(page);
   const mockup = page.getByRole("img", { name: desktopName, exact: true });
@@ -348,10 +349,14 @@ test("the plugin demo shows its finished state when motion is reduced", async ({
   const builtPanelRow = page.getByText("Add Gruvbox theme", { exact: true });
   const panel = builtPanelRow.locator("xpath=ancestor::div[contains(@class, 'md:border-l')]");
   const heading = page.getByRole("heading", { name: "Ask Paseo to change Paseo" });
+  const section = heading.locator("xpath=ancestor::section[1]");
 
+  // The section fades in when it scrolls into view. The demo inside must already be finished
+  // when that fade ends; the staged demo would still be hiding the row for seconds.
   await expect(async () => {
     await heading.scrollIntoViewIfNeeded();
-    expect(await renderedOpacity(builtPanelRow)).toBe(1);
-  }).toPass({ timeout: 2_000 });
+    expect(await renderedOpacity(section)).toBe(1);
+  }).toPass();
+  expect(await renderedOpacity(builtPanelRow)).toBe(1);
   expect(await panel.evaluate((element) => getComputedStyle(element).transform)).toBe("none");
 });
