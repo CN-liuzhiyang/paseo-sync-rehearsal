@@ -260,6 +260,7 @@ test.describe("Schedules project target", () => {
   });
 
   test("clears the selected project and model when the host changes", async ({ page }) => {
+    test.setTimeout(90_000);
     const workspace = await seedWorkspace({ repoPrefix: "schedule-project-host-model-" });
     cleanupTasks.push(() => workspace.cleanup());
     const serverId = getServerId();

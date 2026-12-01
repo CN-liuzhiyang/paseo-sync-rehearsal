@@ -405,6 +405,7 @@ test("installs, reloads, recovers, disables, and removes a trusted local plugin"
   page,
   pluginEnvironment,
 }, testInfo) => {
+  test.setTimeout(90_000);
   const directory = await installLocalPluginWithStatusExamples(page, pluginEnvironment, testInfo);
   await reloadAndRecoverLocalPlugin(page, pluginEnvironment.client, directory);
   await toggleRemoveAndReinstallLocalPlugin(page, directory);

@@ -416,7 +416,7 @@ function promptToText(prompt: AgentPromptInput): string {
 function parseUserMessageDelayMs(prompt: AgentPromptInput): number {
   const match = /delay synthetic user message by (\d+)ms/i.exec(promptToText(prompt));
   const delayMs = Number(match?.[1] ?? 0);
-  return Number.isSafeInteger(delayMs) ? Math.min(delayMs, 2_000) : 0;
+  return Number.isSafeInteger(delayMs) ? Math.min(delayMs, 12_000) : 0;
 }
 
 function shouldWithholdUserMessageUntilInterrupt(prompt: AgentPromptInput): boolean {

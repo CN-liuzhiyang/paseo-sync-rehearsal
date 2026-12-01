@@ -809,9 +809,11 @@ export class ScheduleService {
   }
 
   async delete(id: string, fromSource = false): Promise<void> {
-    if (!fromSource && (await this.inspect(id)).source)
-      throw new Error("Use source forget to delete a project automation");
-    await this.store.delete(id);
+    await this.store.delete(id, (schedule) => {
+      if (!fromSource && schedule?.source) {
+        throw new Error("Use source forget to delete a project automation");
+      }
+    });
   }
 
   private syncHeartbeat(schedule: StoredSchedule, change: "write" | "delete"): void {
